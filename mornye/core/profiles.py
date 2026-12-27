@@ -68,10 +68,17 @@ class ProfileConfig(BaseModel):
     transcode_to: str | None = None
     transcode_bitrate: str = "320k"
     transcode_keep_original: bool = False
+    transcode_max_sample_rate: int = 0
+    transcode_max_bit_depth: int = 0
     m3u_format: str = "m3u8"
     track_max_retries: int = 0
     post_download_action: str = "none"
     post_download_command: str = ""
+    #: Per-service quality id from each extension's qualityOptions, e.g.
+    #: {"amazon": "ac4"}. A service missing here uses `quality`.
+    extension_quality: dict[str, str] = Field(default_factory=dict)
+    #: Deprecated: kept so older profiles load. Nothing reads them — the
+    #: provider APIs are each JS extension's own settings now.
     qobuz_local_api_url: str | None = None
     tidal_custom_api: str | None = None
     timeout_s: int | None = None

@@ -9,12 +9,13 @@ import re
 import unicodedata
 import urllib.parse
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from . import get_amazon_endpoint
 from .cross_loop_lock import CrossLoopLock
 from .env import env_value
 from .http import NetworkManager
+from .lyrics_direct import fetch_genius_async, fetch_kugou_async, fetch_qq_async
 from .response_cache import get as get_cached_response
 from .response_cache import put as put_cached_response
 
@@ -1228,6 +1229,22 @@ _PROVIDER_MAP = {
         ctx.clean_artist,
         ctx.duration_s,
     ),
+    # Offered by the CLI and the TUI long before anything answered to these
+    # names — see core/lyrics_direct.py.
+    "kugou": lambda ctx: fetch_kugou_async(
+        ctx.clean_track,
+        ctx.clean_artist,
+        ctx.duration_s,
+    ),
+    "qq": lambda ctx: fetch_qq_async(
+        ctx.clean_track,
+        ctx.clean_artist,
+        ctx.duration_s,
+    ),
+    "genius": lambda ctx: fetch_genius_async(
+        ctx.clean_track,
+        ctx.clean_artist,
+    ),
 }
 
 
@@ -1300,6 +1317,19 @@ async def fetch_lyrics_async(
         fetcher = _PROVIDER_MAP.get(
             provider_name,
         )
+        if fetcher is None and provider_name.startswith("ext:"):
+            # An installed extension of type lyrics_provider
+            # (core/extension_lyrics.py), ranked like any built-in one.
+            from .extension_lyrics import fetch_extension_lyrics
+
+            def fetcher(ctx: LyricsContext) -> Any:
+                return fetch_extension_lyrics(
+                    provider_name,
+                    ctx.clean_track,
+                    ctx.clean_artist,
+                    ctx.album_name,
+                    ctx.duration_s,
+                )
 
         if not fetcher:
             return "", ""

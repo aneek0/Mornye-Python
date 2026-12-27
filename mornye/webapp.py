@@ -110,6 +110,18 @@ def _token_matches(candidate: str | None, expected: str) -> bool:
 ALLOWED_METHODS: set[str] = {
     "get_version",
     "get_latest_version",
+    "get_pypi_version",
+    "get_network_shares",
+    "get_staged_queue",
+    "add_to_staged_queue",
+    "remove_staged_items",
+    "clear_staged_queue",
+    "retry_staged_items",
+    "start_staged_items",
+    "get_download_history",
+    "remove_download_history",
+    "clear_download_history",
+    "clear_fetch_history",
     "get_artist_images",
     "get_ffmpeg_status",
     "get_node_status",
@@ -128,15 +140,18 @@ ALLOWED_METHODS: set[str] = {
     "load_profile_data",
     "cache_image",
     "get_spotify_home_feed",
+    # Explore's other sources: extensions with a home feed
+    # (core/extension_home_feed.py). Read-only.
+    "get_home_feed_sources",
+    "get_extension_home_feed",
     "search_provider",
     "search_provider_async",
     "get_metadata_sources",
     "remove_history_item",
     "save_profile_data",
     "delete_profile_data",
-    "check_qobuz_api",
-    "check_tidal_api",
     "check_animated_artwork_api",
+    "get_download_dir",
     "set_download_dir",
     "list_network_destinations",
     "save_network_destination",
@@ -157,6 +172,23 @@ ALLOWED_METHODS: set[str] = {
     "run_health_check",
     "scan_local",
     "apply_local_tags",
+    "get_convert_formats",
+    "convert_local_files",
+    "read_file_tags",
+    "save_file_tags",
+    "analyze_audio_file",
+    "get_reorganize_defaults",
+    "plan_library_reorganize",
+    "apply_library_reorganize",
+    "prepare_playback",
+    "get_library_default_folder",
+    "scan_music_library",
+    "get_track_thumb",
+    "get_weekly_releases",
+    "get_lyrics_ai_config",
+    "save_lyrics_ai_config",
+    "translate_lyrics",
+    "save_translated_lyrics",
     "get_dedup_status",
     "scan_for_duplicates",
     "scan_library_duplicates",
@@ -178,8 +210,11 @@ ALLOWED_METHODS: set[str] = {
     "set_subscription_interval",
     "reset_subscription",
     "check_subscriptions",
-    # Extension health (read-only, plus a counter reset).
+    # Extension health (read-only, plus a counter reset), and each
+    # extension's own manifest `serviceHealth` checks (read-only GETs to the
+    # URLs the installed manifests declare).
     "get_extension_health",
+    "check_extension_health",
     "reset_extension_health",
     # Signed sessions (core/signed_session_status.py). The listing never
     # carries a secret; clearing and pruning only drop credentials the next
@@ -203,11 +238,35 @@ ALLOWED_METHODS: set[str] = {
     # pointed at a path on the host.
     "preview_csv",
     "fetch_csv",
+    # Each JS extension's own settings (api_mixins/extension_settings.py).
+    # Secrets are never returned; the writes are admin-only in multi-user
+    # mode, since one install's extensions serve every account.
+    "list_extension_settings",
+    "get_extension_settings",
+    # Extensions that supply lyrics (core/extension_lyrics.py): read-only.
+    "get_lyrics_extensions",
+    "save_extension_settings",
+    "reset_extension_settings",
+    "run_extension_setting_action",
+    # Lets one extension reach the server typed into its own settings on the
+    # LAN (extensions/local_network.py). Widens the sandbox: admin-only.
+    "set_extension_local_network",
+    # Probes the self-hosted endpoint typed in (or saved) for tidal-web /
+    # qobuz-web: an outbound request to a user-chosen URL, so admin-only.
+    "test_custom_endpoint",
 }
 
 NETWORK_DESTINATION_ADMIN_METHODS = {
     "save_network_destination",
     "remove_network_destination",
+}
+
+EXTENSION_SETTINGS_ADMIN_METHODS = {
+    "save_extension_settings",
+    "reset_extension_settings",
+    "run_extension_setting_action",
+    "set_extension_local_network",
+    "test_custom_endpoint",
 }
 
 # Deliberately absent from ALLOWED_METHODS, even though they exist on the Api
@@ -546,6 +605,10 @@ def create_app(token: str | None = None, multiuser: bool = False) -> FastAPI:
             workers=1,
             persist=True,
             kind="single-user",
+            # One user, so no one to crowd out: the per-owner cap only
+            # refused (and, for a subscription check, lost) the 51st of a
+            # large batch of new releases (issue #271).
+            max_pending_per_owner=None,
         )
         api._download_queue = download_queue
 
@@ -965,7 +1028,9 @@ def create_app(token: str | None = None, multiuser: bool = False) -> FastAPI:
                 },
                 status_code=400,
             )
-        if multiuser and method_name in NETWORK_DESTINATION_ADMIN_METHODS:
+        if multiuser and method_name in (
+            NETWORK_DESTINATION_ADMIN_METHODS | EXTENSION_SETTINGS_ADMIN_METHODS
+        ):
             from .core.web_users import is_admin
 
             if not await run_in_threadpool(
@@ -1024,8 +1089,11 @@ def create_app(token: str | None = None, multiuser: bool = False) -> FastAPI:
     # single-user mode there is nobody to reuse it for, so nothing is added.
     _private_headers = {"Cache-Control": "no-store"} if multiuser else None
 
+    # `def`, not `async def`: listing a directory is blocking I/O (slow on a
+    # NAS share), and FastAPI runs a plain function in its threadpool instead
+    # of on the event loop that also carries the progress WebSocket.
     @app.get("/api/browse-folder")
-    async def browse_folder(request: Request, path: str | None = None) -> JSONResponse:
+    def browse_folder(request: Request, path: str | None = None) -> JSONResponse:
         target_api = api_for(request)
         # In multi-user mode the only approved root is the caller's own
         # download folder, and it is also where browsing starts — landing
@@ -1083,6 +1151,43 @@ def create_app(token: str | None = None, multiuser: bool = False) -> FastAPI:
             },
             headers=_private_headers,
         )
+
+    # Also a plain `def`, for the same reason as the folder browser above.
+    @app.get("/api/media")
+    def media(request: Request, path: str):
+        """Streams an audio file (or a player copy of it) with Range support,
+        so the in-page player can seek. Same approved roots as the folder
+        browser: in multi-user mode only the caller's own download folder."""
+        from .core.media_server import content_type_for
+        from .core.paths import cache_path
+
+        target_api = api_for(request)
+        if not path or "\x00" in path:
+            return PlainTextResponse("Bad path", status_code=400)
+        roots = [
+            os.path.realpath(target_api.download_dir),
+            os.path.realpath(cache_path("playback")),
+        ]
+        if not multiuser:
+            roots.append(os.path.realpath(Path.home()))
+        try:
+            full = os.path.realpath(os.path.expanduser(path))
+        except (OSError, ValueError):
+            return PlainTextResponse("Bad path", status_code=400)
+        # Containment first, existence second: a path outside the approved
+        # roots is never probed on disk, so it cannot be told apart from a
+        # missing one. Only `full`, after this check, is ever used.
+        # (A file is never a root itself, so "inside" is a plain prefix test.)
+        for root in roots:
+            if full.startswith(root.rstrip(os.sep) + os.sep):
+                if not os.path.isfile(full):
+                    break
+                return FileResponse(
+                    full,
+                    media_type=content_type_for(Path(full)),
+                    headers={"Cache-Control": "no-store"},
+                )
+        return PlainTextResponse("Not found", status_code=404)
 
     @app.get("/api/get-home-dir")
     async def get_home_dir(request: Request) -> JSONResponse:
@@ -1187,7 +1292,13 @@ def create_app(token: str | None = None, multiuser: bool = False) -> FastAPI:
             event_name,
             broadcast_application_event,
         )
-    application_download_service = DownloadService(event_bus=application_events)
+    from .application.metadata_service import MetadataService
+
+    application_download_service = DownloadService(
+        event_bus=application_events,
+        # Real metadata, not the compatibility stub (see app.py).
+        metadata_service=MetadataService(compatibility_fallback=False),
+    )
     application_job_service = JobService(
         download_service=application_download_service,
         event_bus=application_events,
@@ -1226,12 +1337,22 @@ def create_app(token: str | None = None, multiuser: bool = False) -> FastAPI:
         html = (FRONTEND_DIR / "index.html").read_text(encoding="utf-8")
         inject = (
             "<script>window.__MORNYE_WEB_MODE__ = true;</script>\n"
-            '<script src="/web-shim.js?v=20261021"></script>\n'
+            '<script src="/web-shim.js"></script>\n'
         )
-        html = html.replace(
-            '<script src="toast-system.js?v=20261021"></script>',
-            inject + '<script src="toast-system.js?v=20261021"></script>',
-        )
+        # Before the first app script. index.html marks the spot with a
+        # comment, because matching the script tag itself silently dropped the
+        # shim (and with it every API call) whenever that tag changed shape —
+        # a bumped `?v=` once, the timestamped loader another time.
+        marker = "<!--MORNYE-APP-SCRIPTS"
+        if marker in html:
+            html = html.replace(marker, inject + marker, 1)
+        else:
+            html = re.sub(
+                r'(<script src="toast-system\.js[^"]*"></script>)',
+                lambda m: inject + m.group(1),
+                html,
+                count=1,
+            )
         # Marks the document as browser-served before the first paint, so CSS
         # can drop the chrome that only makes sense in the pywebview window
         # (the frameless titlebar and its traffic-light buttons, which call

@@ -36,23 +36,23 @@ function showSkeletonTracks(count = 5) {
   
   // Clear the table and insert skeletons using the SAME grid as real tracks
   container.innerHTML = Array(count).fill(0).map(() => `
-    <div class="track-row" style="pointer-events: none; border-bottom: 1px solid var(--border);">
-      <div><div class="skeleton" style="width:14px; height:14px; border-radius:2px;"></div></div>
-      <div><div class="skeleton" style="width:16px; height:14px;"></div></div>
+    <div class="track-row u-border-bottom-1-solid-border" style="pointer-events:none;">
+      <div><div class="skeleton u-w-14 u-h-14 u-r-2"></div></div>
+      <div><div class="skeleton u-w-16 u-h-14"></div></div>
       <div class="tr-title-cell">
-        <div class="skeleton" style="width:44px; height:44px; border-radius:6px; flex-shrink:0;"></div>
-        <div style="display:flex; flex-direction:column; gap:6px; width:100%;">
-          <div class="skeleton skeleton-text" style="margin:0; width:70%;"></div>
-          <div class="skeleton skeleton-text short" style="margin:0; width:40%;"></div>
+        <div class="skeleton u-w-44 u-h-44 u-r-6 u-shrink-0"></div>
+        <div class="u-dir-column u-gap-6 u-w-100pct" style="display:flex;">
+          <div class="skeleton skeleton-text u-m-0 u-w-70pct"></div>
+          <div class="skeleton skeleton-text short u-m-0 u-w-40pct"></div>
         </div>
       </div>
-      <div><div class="skeleton skeleton-text" style="margin:0 auto; width:50%;"></div></div>
-      <div><div class="skeleton skeleton-text" style="margin:0 22px 0 auto; width:40px;"></div></div>
+      <div><div class="skeleton skeleton-text u-m-0-auto u-w-50pct"></div></div>
+      <div><div class="skeleton skeleton-text u-m-0-22-0-auto u-w-40"></div></div>
       <div class="tr-actions">
-        <div class="skeleton" style="width:30px; height:30px; border-radius:6px;"></div>
-        <div class="skeleton" style="width:30px; height:30px; border-radius:6px;"></div>
-        <div class="skeleton" style="width:30px; height:30px; border-radius:6px;"></div>
-        <div class="skeleton" style="width:30px; height:30px; border-radius:6px;"></div>
+        <div class="skeleton u-w-30 u-h-30 u-r-6"></div>
+        <div class="skeleton u-w-30 u-h-30 u-r-6"></div>
+        <div class="skeleton u-w-30 u-h-30 u-r-6"></div>
+        <div class="skeleton u-w-30 u-h-30 u-r-6"></div>
       </div>
     </div>
   `).join("");
@@ -80,10 +80,10 @@ function updateSaveButtonVisual() {
     if (isDirty) {
         btn.style.opacity = "1";
         btn.textContent = "Save Changes (Unsaved)";
-        btn.style.borderColor = "var(--red)"; // Visual cue
+        btn.dataset.dirty = "true"; // red border: styles.css
     } else {
         btn.textContent = "Save Changes";
-        btn.style.borderColor = "var(--yellow-d)";
+        btn.dataset.dirty = "false";
     }
 }
 
@@ -97,6 +97,11 @@ const $ = id => document.getElementById(id);
 const ts = () => new Date().toLocaleTimeString('en-US');
 // ── Global Initialization ──────────────────────────────────────────────────
 const toastMgr = new ToastManager();
+// A top-level `const` is not a property of `window`, and the settings code
+// reaches the manager as `window.toastMgr`: without this line every
+// "Notification sounds" change and every saved setting was dropped, and the
+// sound followed only the browser's own localStorage (issue #254).
+window.toastMgr = toastMgr;
 
 // ── View switching ───────────────────────────────────────────────────────────
 function switchView(name) {
@@ -111,17 +116,107 @@ function switchView(name) {
   document.querySelectorAll('.nav-btn[id^="nav-"]').forEach(b => b.classList.remove('active'));
   $('view-' + name)?.classList.add('active');
   $('nav-' + name)?.classList.add('active');
+  if (name === 'local') loadNetworkShares();
+  if (name === 'queue') { loadStaged(); window.dismissDownloadToast?.(); }
+  if (name === 'history') loadHistory();
+  if (name === 'following') loadWeeklyReleases(false);
+  if (name === 'player') initPlayerView();
+}
+
+// Mounted network shares as one-click picks under the library path field:
+// smb://nas/Music works typed in too, but only once the OS has mounted it,
+// and these are exactly the ones that will open.
+async function loadNetworkShares() {
+  const box = $('local-network-shares');
+  if (!box || !window.pywebview?.api?.get_network_shares) return;
+  try {
+    const res = await window.pywebview.api.get_network_shares();
+    const shares = res?.shares || [];
+    box.classList.toggle('hidden', shares.length === 0);
+    box.innerHTML = shares.length
+      ? '<span class="share-chips-label">Network:</span>' + shares.map(s =>
+          `<button type="button" class="share-chip" title="${escHtml(s.path)}" data-path="${escHtml(s.path)}">`
+          + '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="3" width="20" height="8" rx="2"/><rect x="2" y="13" width="20" height="8" rx="2"/><line x1="6" y1="7" x2="6.01" y2="7"/><line x1="6" y1="17" x2="6.01" y2="17"/></svg>'
+          + `${escHtml(s.label)}</button>`).join('')
+      : '';
+    box.querySelectorAll('.share-chip').forEach(btn => btn.addEventListener('click', () => {
+      const input = $('local-path-input');
+      if (input) { input.value = btn.dataset.path; input.focus(); }
+    }));
+  } catch (e) { /* the field still accepts a typed path */ }
+}
+
+// ── Sidebar ──────────────────────────────────────────────────────────────────
+// Labelled by default; collapsed it folds back to the icon rail. The choice is
+// a per-browser convenience, so localStorage is enough — the <body> script in
+// index.html applies it before the first paint.
+function toggleSidebar(force) {
+  const collapsed = typeof force === 'boolean'
+    ? force
+    : !document.body.classList.contains('sidebar-collapsed');
+  document.body.classList.toggle('sidebar-collapsed', collapsed);
+  const btn = document.querySelector('.sb-collapse');
+  if (btn) {
+    btn.setAttribute('aria-pressed', String(collapsed));
+    btn.title = collapsed ? 'Expand sidebar' : 'Collapse sidebar';
+    const label = btn.querySelector('.nav-label');
+    if (label) label.textContent = collapsed ? 'Expand' : 'Collapse';
+  }
+  try { localStorage.setItem('mornye-sidebar', collapsed ? 'collapsed' : 'expanded'); } catch (e) {}
+}
+
+// ── Settings search ──────────────────────────────────────────────────────────
+// Typing searches every page at once: all pages are shown, rows whose label
+// does not match are hidden, and a section with nothing left goes too. An
+// empty query puts the single active page back.
+function filterSettings(query) {
+  const q = (query || '').trim().toLowerCase();
+  const body = document.querySelector('#view-settings .s-body');
+  if (!body) return;
+  body.classList.toggle('searching', !!q);
+  let anyVisible = false;
+  body.querySelectorAll('.tc').forEach(tc => {
+    let pageHits = 0;
+    tc.querySelectorAll('.s-section').forEach(section => {
+      const title = (section.querySelector('.s-title')?.textContent || '').toLowerCase();
+      const titleHit = !!q && title.includes(q);
+      let hits = 0;
+      section.querySelectorAll('.s-row').forEach(row => {
+        const hit = !q || titleHit || row.textContent.toLowerCase().includes(q);
+        row.classList.toggle('s-filtered', !hit);
+        if (hit) hits++;
+      });
+      const rows = section.querySelectorAll('.s-row').length;
+      // Sections built from something other than .s-row (lists, grids) match
+      // on their whole text instead.
+      const sectionHit = !q || titleHit || hits > 0
+        || (rows === 0 && section.textContent.toLowerCase().includes(q));
+      section.classList.toggle('s-filtered', !sectionHit);
+      if (sectionHit) pageHits++;
+    });
+    tc.classList.toggle('search-hit', !!q && pageHits > 0);
+    if (pageHits > 0) anyVisible = true;
+  });
+  $('settings-no-match')?.classList.toggle('hidden', !q || anyVisible);
 }
 
 function switchTab(name, btn) {
+  const search = $('settings-search');
+  if (search && search.value) { search.value = ''; filterSettings(''); }
   document.querySelectorAll('.stab').forEach(t => t.classList.remove('active'));
   document.querySelectorAll('.tc').forEach(c => c.classList.remove('active'));
   btn.classList.add('active');
   $('tc-' + name).classList.add('active');
+  if (name === 'status' && !extensionStatusChecking) {
+    // Lists the installed extensions' checks without running them; Check
+    // runs them. Re-read each time: an extension may have been installed.
+    loadExtensionStatusList();
+  }
   if (name === 'extensions') {
     loadRegistries();
     loadDirectories();
     loadTrustedKeys();
+    loadExtensionSettings();
     loadExtensionHealth();
     loadSignedSessions();
   }
@@ -148,7 +243,7 @@ function setThemeClass(dark) {
   // when the OS flips under an 'auto' choice.
   try {
     const tc = document.querySelector('meta[name="theme-color"]');
-    if (tc) tc.setAttribute('content', dark ? '#000000' : '#f2f2f7');
+    if (tc) tc.setAttribute('content', dark ? '#0e0c0b' : '#f6f2ec');
   } catch (e) { /* no <head> access is not worth failing the theme over */ }
 }
 
@@ -191,25 +286,40 @@ function syncSystemTheme(e) {
 }
 
 //: Must match MornyeAPI.ACCENTS in app.py and the --accent-* blocks in
-//: styles.css. 'green' is the default and has no block of its own: it is
-//: what :root already says, so it is applied by removing the attribute.
-const ACCENTS = ['green', 'blue', 'purple', 'pink', 'orange', 'red', 'cyan', 'amber'];
+//: styles.css. 'teal' (the logo's colour) is the default and has no block of
+//: its own: it is what :root already says, so it is applied by removing the
+//: attribute.
+const ACCENTS = ['teal', 'green', 'blue', 'purple', 'pink', 'orange', 'red', 'cyan', 'amber'];
+//: Bumped by a rebrand that changes the default accent. Stored both in
+//: localStorage ('mornye-brand') and in gui-settings.json ('brand', written by
+//: save_accent()) so the one-off migration below happens once per install.
+const BRAND_VERSION = 2;
+
+// Before the warm rebrand the default accent was 'green', and nearly every
+// stored 'green' is that untouched default rather than a choice. Move it to
+// the new default once; anyone who picks green again afterwards keeps it.
+function migrateAccent(accent, cfgBrand) {
+  let done = Number(cfgBrand) >= BRAND_VERSION;
+  try { done = done || localStorage.getItem('mornye-brand') === String(BRAND_VERSION); } catch (e) {}
+  try { localStorage.setItem('mornye-brand', String(BRAND_VERSION)); } catch (e) {}
+  return (!done && accent === 'green') ? 'teal' : accent;
+}
 
 // data-accent goes on <html> *and* <body>, the same pair the theme classes
 // use (see setThemeClass) — styles.css keys the accent blocks off both, so
 // that the token values are in scope no matter which element a rule resolves
 // against.
 function applyAccent(accent) {
-  const val = ACCENTS.includes(accent) ? accent : 'green';
+  const val = ACCENTS.includes(accent) ? accent : 'teal';
   for (const el of [document.documentElement, document.body]) {
     if (!el) continue;
-    if (val === 'green') el.removeAttribute('data-accent');
+    if (val === 'teal') el.removeAttribute('data-accent');
     else el.setAttribute('data-accent', val);
   }
 }
 
 function changeAccent() {
-  const val = $('config-accent')?.value || 'green';
+  const val = $('config-accent')?.value || 'teal';
   applyAccent(val);
   // Three copies for the same reason changeTheme() keeps three: the two
   // localStorage writes are per-origin and can vanish, gui-settings.json is
@@ -228,9 +338,11 @@ function changeAccent() {
 function loadAccentFromStorage() {
   const stored = (() => {
     try { return localStorage.getItem('mornye-accent'); } catch (e) { return null; }
-  })() || 'green';
-  if ($('config-accent')) $('config-accent').value = stored;
-  applyAccent(stored);
+  })() || 'teal';
+  const accent = migrateAccent(stored);
+  try { localStorage.setItem('mornye-accent', accent); } catch (e) {}
+  if ($('config-accent')) $('config-accent').value = accent;
+  applyAccent(accent);
 }
 
 function loadThemeFromStorage() {
@@ -260,6 +372,12 @@ function changePreviewVolume() {
 function changeFont() {
   const font = $('config-font').value;
   document.documentElement.style.setProperty('--app-font', font);
+  // Titles use the display face (Fraunces) only with the default font; any
+  // other choice applies to them too, so the whole window follows the
+  // setting instead of the headings staying behind.
+  const isDefault = /^'Inter'/.test(font);
+  if (isDefault) document.documentElement.style.removeProperty('--font-display');
+  else document.documentElement.style.setProperty('--font-display', font);
   try {
     const stored = JSON.parse(localStorage.getItem(SETTINGS_STORAGE_KEY) || '{}');
     stored.font = font;
@@ -326,11 +444,10 @@ function applySettings(settings = {}) {
   // Same dedicated-key-wins-over-blob dance as the theme above, for the
   // same reason: gui-settings.json is what survives, localStorage is what
   // the next launch reads first.
-  let accent = cfg.accent || 'green';
-  try {
-    accent = localStorage.getItem('mornye-accent') || accent;
-    localStorage.setItem('mornye-accent', accent);
-  } catch (e) {}
+  let accent = cfg.accent || 'teal';
+  try { accent = localStorage.getItem('mornye-accent') || accent; } catch (e) {}
+  accent = migrateAccent(accent, cfg.brand);
+  try { localStorage.setItem('mornye-accent', accent); } catch (e) {}
   if ($('config-accent')) $('config-accent').value = accent;
   const soundEnabled = cfg.sound_enabled !== false && cfg.notification_sound !== false;
   if ($('config-sound-enabled')) $('config-sound-enabled').checked = soundEnabled;
@@ -358,6 +475,10 @@ function applySettings(settings = {}) {
   if ($('config-artist-sub')) $('config-artist-sub').checked = cfg.use_artist_subfolders;
   if ($('config-album-sub')) $('config-album-sub').checked = cfg.use_album_subfolders;
   if ($('config-playlist-sub')) $('config-playlist-sub').checked = cfg.create_playlist_subfolders !== false;
+  if ($('config-library-scan-dirs')) {
+    const dirs = cfg.library_scan_dirs;
+    $('config-library-scan-dirs').value = Array.isArray(dirs) ? dirs.join('; ') : (dirs || '');
+  }
   if ($('config-first-artist')) $('config-first-artist').checked = cfg.first_artist_only;
   if ($('config-artist-separator')) $('config-artist-separator').value = cfg.artist_separator || '';
   updateArtistSeparatorState(cfg.first_artist_only);
@@ -370,8 +491,8 @@ function applySettings(settings = {}) {
   if ($('config-retries')) $('config-retries').value = cfg.track_max_retries;
   if ($('config-post-action')) { $('config-post-action').value = cfg.post_download_action; onPostChange(); }
   if ($('config-post-cmd')) $('config-post-cmd').value = cfg.post_download_command;
-  if ($('config-qobuz-local-api')) $('config-qobuz-local-api').value = cfg.qobuz_local_api_url || '';
-  if ($('config-tidal-api')) $('config-tidal-api').value = cfg.tidal_custom_api || '';
+  extensionQualityChoices = { ...(cfg.extension_quality || {}) };
+  renderExtensionQualityRows();
   if ($('config-animated-artwork-api-url')) $('config-animated-artwork-api-url').value = cfg.animated_artwork_api_url || '';
   if ($('config-acoustid-key')) $('config-acoustid-key').value = cfg.acoustid_api_key || '';
   if ($('config-loop')) $('config-loop').value = cfg.loop;
@@ -382,6 +503,7 @@ function applySettings(settings = {}) {
   }
   lastAppliedServices = Array.isArray(cfg.services) ? cfg.services : lastAppliedServices;
   applyListState('services-list', cfg.services);
+  if (Array.isArray(cfg.lyrics_providers)) lastAppliedLyrics = cfg.lyrics_providers;
   applyListState('lyrics-list', cfg.lyrics_providers);
   applyListState('enrich-list', cfg.enrich_providers);
   updateAllApiConfigDisplays();
@@ -597,6 +719,9 @@ const ALL_LYRICS = [
   { id:'amazon',     label:'Amazon',     on:false, iconFile:'amzn.png', iconClass:'amazon' },
   { id:'unison',     label:'Unison',     on:false, icon:'UN', iconClass:'unison' },
   { id:'jiosaavn',   label:'JioSaavn',   on:false, icon:'JS', iconClass:'jiosaavn' },
+  { id:'kugou',      label:'KuGou',      on:false, icon:'KG', iconClass:'kugou' },
+  { id:'qq',         label:'QQ Music',   on:false, icon:'QQ', iconClass:'qq' },
+  { id:'genius',     label:'Genius',     on:false, icon:'GE', iconClass:'genius' },
   { id:'spotify',    label:'Spotify',    on:false, iconFile:'spotify.svg', iconClass:'spotify' },
 ];
 const ALL_ENRICH = [
@@ -610,11 +735,11 @@ const ALL_ENRICH = [
 const SETTINGS_STORAGE_KEY = 'mornye-settings';
 const DEFAULT_SETTINGS = {
   theme: 'auto',
-  accent: 'green',
+  accent: 'teal',
   sound_enabled: true,
   notification_sound: true,
   preview_volume: 100,
-  font: "-apple-system, BlinkMacSystemFont, Inter, 'Segoe UI', sans-serif",
+  font: "'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif",
   quality: 'LOSSLESS',
   allow_fallback: false,
   lyrics: true,
@@ -627,6 +752,7 @@ const DEFAULT_SETTINGS = {
   use_artist_subfolders: true,
   use_album_subfolders: true,
   create_playlist_subfolders: true,
+  library_scan_dirs: '',
   first_artist_only: false,
   artist_separator: '',
   track_max_retries: 0,
@@ -637,8 +763,9 @@ const DEFAULT_SETTINGS = {
   transcode_keep_original: false,
   verify_hires: false,
   redownload_fake_hires: false,
-  qobuz_local_api_url: '',
-  tidal_custom_api: '',
+  // Per-service quality id from each extension's manifest qualityOptions,
+  // e.g. { amazon: 'ac4' }. Missing = use the global tier.
+  extension_quality: {},
   acoustid_api_key: '',
   loop: 0,
   log_level: 'INFO',
@@ -654,11 +781,20 @@ async function fetchVersionWithRetry(retries = 10, delayMs = 200) {
   for (let i = 0; i < retries; i++) {
     try {
       if (window.pywebview?.api && typeof window.pywebview.api.get_version === 'function') {
-        const v = await window.pywebview.api.get_version();
-        const tb = document.getElementById('tb-version');
-        const hero = document.getElementById('hero-version');
-        if (tb) tb.innerText = v && v !== 'unknown' ? `v${v}` : 'v...';
-        if (hero) hero.innerText = v && v !== 'unknown' ? `v${v}` : 'v...';
+        const local = await window.pywebview.api.get_version();
+        // The version on show is the published one on PyPI — what `pip
+        // install mornye` gives you — with the local build's own number as
+        // the fallback when PyPI cannot be reached.
+        let v = local;
+        try {
+          const pypi = await window.pywebview.api.get_pypi_version?.();
+          if (pypi?.version) v = pypi.version;
+        } catch (e) { /* offline: keep the local version */ }
+        const label = v && v !== 'unknown' ? `v${v}` : 'v...';
+        for (const id of ['tb-version', 'hero-version', 'sb-version']) {
+          const el = document.getElementById(id);
+          if (el) el.innerText = label;
+        }
         if (v && v !== 'unknown' && v !== '...') {
           await checkLatestVersion(v);
         }
@@ -672,6 +808,8 @@ async function fetchVersionWithRetry(retries = 10, delayMs = 200) {
 }
 
 document.addEventListener('DOMContentLoaded', () => fetchVersionWithRetry(20, 200));
+// Sync the collapse button's label/aria with the state the <body> script restored.
+document.addEventListener('DOMContentLoaded', () => toggleSidebar(document.body.classList.contains('sidebar-collapsed')));
 
 const UPDATE_RELEASE_URL = 'https://github.com/mornyeapp/Mornye-Python/releases';
 
@@ -780,7 +918,26 @@ function getChecked(id) {
     .map(el => el.dataset.value);
 }
 
-populateList('services-list', ALL_SERVICES);
+// The download sources are the installed extensions and nothing else: the
+// list starts empty and refreshInstalledServices() fills it from the
+// backend. A fresh install with no extension shows that, not twelve
+// services that could only fail.
+function showServicesPlaceholder(message, withLink = false) {
+  const el = $('services-list');
+  if (!el) return;
+  const link = withLink
+    ? ` <a href="#" onclick="openExtensionsSettings(); return false;">Settings → Extensions</a>.`
+    : '';
+  el.innerHTML = `<div class="s-label u-fs-11_5 u-p-6-2">${escHtml(message)}${link}</div>`;
+}
+
+function openExtensionsSettings() {
+  switchView('settings');
+  const tab = document.querySelector('.stab[onclick*="extensions"]');
+  if (tab) switchTab('extensions', tab);
+}
+
+showServicesPlaceholder('Reading the installed extensions…');
 populateList('lyrics-list',   ALL_LYRICS.map(x => ({ ...x, badge: null })));
 populateList('enrich-list',   ALL_ENRICH.map(x => ({ ...x, badge: null })));
 
@@ -790,34 +947,96 @@ populateList('enrich-list',   ALL_ENRICH.map(x => ({ ...x, badge: null })));
 // backend knows: refreshInstalledServices() replaces the list with those,
 // exactly as the interactive wizard does (both read
 // extensions/catalog.installed_download_services).
+// The backend installed or removed extensions (startup install finished, a
+// registry was added): the provider list and the Extensions page re-read.
+window.app_extensions_changed = function () {
+  refreshInstalledServices();
+  refreshLyricsExtensions();
+  if ($('tc-extensions')?.classList.contains('active')) {
+    loadExtensionSettings?.();
+    loadExtensionHealth?.();
+  }
+};
+
+// The lyrics providers saved last, so an extension's entry ("ext:jellyfin")
+// keeps its place and tick even though the list is drawn before the backend
+// has said which extensions are installed.
+let lastAppliedLyrics = null;
+
+// Extensions of type lyrics_provider (core/extension_lyrics.py) join the
+// built-in lyrics providers, off by default, ranked like any other.
+async function refreshLyricsExtensions() {
+  const api = window.pywebview?.api;
+  if (typeof api?.get_lyrics_extensions !== 'function' || !$('lyrics-list')) return;
+  let rows;
+  try {
+    rows = (await api.get_lyrics_extensions())?.extensions || [];
+  } catch (e) {
+    return;
+  }
+  const el = $('lyrics-list');
+  const shown = [...el.querySelectorAll('.sort-item')].map((x) => x.dataset.value);
+  const wanted = getChecked('lyrics-list');
+  (lastAppliedLyrics || []).forEach((id, i) => {
+    if (!shown.includes(id) && rows.some((r) => r.id === id)) {
+      wanted.splice(Math.min(i, wanted.length), 0, id);
+    }
+  });
+  const builtIn = ALL_LYRICS.map((x) => ({ ...x, badge: null }));
+  const fromExtensions = rows.map((r) => ({
+    id: r.id, label: escHtml(r.label), on: false, icon: 'EX', iconClass: 'ext',
+    title: `the ${r.label} extension`,
+  }));
+  populateList('lyrics-list', [...builtIn, ...fromExtensions]);
+  applyListState('lyrics-list', wanted);
+}
+
 async function refreshInstalledServices() {
-  if (typeof window.pywebview?.api?.get_download_services !== 'function') return;
+  if (typeof window.pywebview?.api?.get_download_services !== 'function') {
+    // An older backend that cannot say what is installed: the built-in list.
+    populateList('services-list', ALL_SERVICES);
+    applyListState('services-list', lastAppliedServices);
+    return;
+  }
   let services;
   try {
     const result = await window.pywebview.api.get_download_services();
     services = result?.services;
   } catch (e) {
     console.warn('[services] could not read the installed providers:', e);
+    showServicesPlaceholder('Could not read the installed extensions.');
     return;
   }
-  // Nothing installed, or an older backend: keep the built-in list. An empty
-  // picker is indistinguishable from a broken one.
-  if (!Array.isArray(services) || !services.length) return;
+  // Nothing installed: say so instead of offering sources that cannot work.
+  if (!Array.isArray(services) || !services.length) {
+    installedServiceRows = [];
+    renderExtensionQualityRows();
+    showServicesPlaceholder('No download extension is installed yet. Add a registry in', true);
+    return;
+  }
+
+  installedServiceRows = services;
+  renderExtensionQualityRows();
 
   const known = new Map(ALL_SERVICES.map(x => [x.id, x]));
   const items = services.map(svc => {
     const preset = known.get(svc.id);
-    if (preset) return { ...preset, title: (svc.extensions || []).join(', ') };
+    // The JS extension downloads first; the Python one, if any, is its
+    // fallback. Say so in the tooltip, and take the badge from what the
+    // primary extension's manifest says it delivers.
+    const title = serviceTitle(svc);
+    const badge = serviceBadge(svc);
+    if (preset) return { ...preset, badge: badge || preset.badge, title };
     // A provider this build has no artwork or label for — a third-party
     // extension, most likely. It still belongs in the list.
     return {
       id: svc.id,
       label: svc.label || svc.id,
-      badge: null,
+      badge,
       on: false,
       icon: (svc.id || '?').slice(0, 2).toUpperCase(),
       iconClass: svc.id,
-      title: (svc.extensions || []).join(', '),
+      title,
     };
   });
 
@@ -830,6 +1049,68 @@ async function refreshInstalledServices() {
 //: What applySettings() last put in the services list, so a refresh that
 //: arrives after it can restore the user's order instead of the defaults.
 let lastAppliedServices = ALL_SERVICES.filter(s => s.on).map(s => s.id);
+
+// ── Per-service quality (extension qualityOptions) ───────────────────────────
+// `var`, not `let`: applySettings() can run before this part of the file has
+// been evaluated, and a `let` would still be in its temporal dead zone.
+//: Rows from get_download_services(), with each service's quality_options.
+var installedServiceRows = [];
+//: { serviceId: qualityOptionId } — what the user picked per service.
+var extensionQualityChoices = {};
+
+function serviceTitle(svc) {
+  const exts = svc.extensions || [];
+  if (!svc.primary || exts.length < 2) return exts.join(', ');
+  const fallback = exts.filter(e => e !== svc.primary);
+  return `${svc.primary} (fallback: ${fallback.join(', ')})`;
+}
+
+function serviceBadge(svc) {
+  const opts = svc.quality_options || [];
+  if (!opts.length) return null;
+  if (svc.atmos) return 'ATMOS';
+  const text = o => `${o.id} ${o.label}`.toLowerCase();
+  if (opts.some(o => o.kind === 'lossless' || /flac|lossless|alac/.test(text(o)))) return 'FLAC';
+  const first = opts[0];
+  const m = /(aac|opus|mp3|m4a)/.exec(text(first));
+  return m ? m[1].toUpperCase() : null;
+}
+
+function renderExtensionQualityRows() {
+  const section = $('ext-quality-section');
+  const box = $('ext-quality-rows');
+  if (!section || !box) return;
+  const rows = (installedServiceRows || []).filter(s => (s.quality_options || []).length > 1);
+  section.style.display = rows.length ? '' : 'none';
+  box.innerHTML = rows.map(svc => {
+    const current = extensionQualityChoices?.[svc.id] || '';
+    const opts = [`<option value="">Use global quality</option>`].concat(
+      svc.quality_options.map(o =>
+        `<option value="${regEscapeHtml(o.id)}" ${o.id === current ? 'selected' : ''} title="${regEscapeHtml(o.description || '')}">${regEscapeHtml(o.label || o.id)}</option>`)
+    ).join('');
+    return `<div class="s-row u-pl-16 u-bl-2-solid-border2 u-ml-4">
+      <span class="s-label">${regEscapeHtml(svc.label || svc.id)}<small>${regEscapeHtml(svc.primary || '')}</small></span>
+      <select data-service="${regEscapeHtml(svc.id)}" onchange="onExtensionQualityChange(this)">${opts}</select>
+    </div>`;
+  }).join('');
+}
+
+function onExtensionQualityChange(select) {
+  const service = select.dataset.service;
+  if (!service) return;
+  if (select.value) extensionQualityChoices[service] = select.value;
+  else delete extensionQualityChoices[service];
+  isDirty = true;
+  updateSaveButtonVisual();
+}
+
+function collectExtensionQuality() {
+  const out = {};
+  for (const [service, id] of Object.entries(extensionQualityChoices || {})) {
+    if (id) out[service] = id;
+  }
+  return out;
+}
 
 // ── HC chips ─────────────────────────────────────────────────────────────────
 const API_SOURCES = [
@@ -936,12 +1217,90 @@ function buildStatusCard(source) {
   </div>`;
 }
 
-/** Renders the lyrics provider status cards. */
+/** Renders the extension and lyrics provider status cards. */
 function renderStatusGrids() {
+  renderExtensionStatusGrid();
   const servicesGrid = $('status-services-grid');
   if (servicesGrid) {
     servicesGrid.innerHTML = API_SOURCES.map((source) => buildStatusCard(source)).join('');
   }
+}
+
+// ── Extension checks (manifest `serviceHealth`, core/health_check.py) ──────
+// `var`: renderStatusGrids() runs while this file is still being evaluated.
+var extensionStatusRows = [];
+var extensionStatusChecking = false;
+var extensionStatusLoaded = false;
+
+function extensionStatusOf(row) {
+  if (extensionStatusChecking) return 'checking';
+  if (row.ok === true) return 'online';
+  if (row.ok === false) return 'offline';
+  return 'idle';
+}
+
+function renderExtensionStatusGrid() {
+  const grid = $('status-extensions-grid');
+  if (!grid) return;
+  if (!extensionStatusRows.length) {
+    grid.innerHTML = `<div class="s-label u-fs-11_5 u-grid-column-1-n1">${
+      extensionStatusLoaded
+        ? 'No installed extension declares a health check.'
+        : 'Loading the installed extensions…'}</div>`;
+    return;
+  }
+  grid.innerHTML = extensionStatusRows.map((row) => {
+    const checks = (row.checks || []).map((c) => {
+      const state = c.ok === true ? '✓' : c.ok === false ? '✗' : '·';
+      const latency = c.latency >= 0 ? ` · ${c.latency} ms` : '';
+      const detail = c.detail ? ` — ${c.detail}` : '';
+      return `<div class="s-label u-fs-11" title="${regEscapeHtml(c.url)}">${state} ${regEscapeHtml(c.label)}${regEscapeHtml(detail)}${latency}</div>`;
+    }).join('');
+    return `<div class="status-card" title="${regEscapeHtml(row.name)}">
+      <div class="status-card-header">
+        <div class="status-card-left">
+          ${renderPlatformIcon(row.service)}
+          <div class="status-card-name">${regEscapeHtml(row.display_name)}</div>
+        </div>
+        ${renderStatusIcon(extensionStatusOf(row))}
+      </div>
+      ${checks}
+    </div>`;
+  }).join('');
+}
+
+async function loadExtensionStatusList() {
+  if (!window.pywebview?.api?.check_extension_health) return;
+  try {
+    const res = await window.pywebview.api.check_extension_health(null, false);
+    // Keep the last result of an extension that is still installed.
+    const previous = new Map(extensionStatusRows.map((row) => [row.name, row]));
+    extensionStatusRows = (res?.extensions || []).map((row) => previous.get(row.name) || row);
+  } catch (e) {
+    extensionStatusRows = [];
+  }
+  extensionStatusLoaded = true;
+  renderExtensionStatusGrid();
+}
+
+async function checkExtensions() {
+  if (!window.pywebview?.api?.check_extension_health) return { ok: 0, total: 0 };
+  extensionStatusChecking = true;
+  renderExtensionStatusGrid();
+  try {
+    const res = await window.pywebview.api.check_extension_health(null, true);
+    extensionStatusRows = res?.extensions || [];
+  } catch (e) {
+    extensionStatusRows = extensionStatusRows.map((row) => ({ ...row, ok: false }));
+  } finally {
+    extensionStatusChecking = false;
+    extensionStatusLoaded = true;
+    renderExtensionStatusGrid();
+  }
+  return {
+    ok: extensionStatusRows.filter((row) => row.ok === true).length,
+    total: extensionStatusRows.length,
+  };
 }
 
 /**
@@ -951,6 +1310,15 @@ function renderStatusGrids() {
 function updateStatusSummary(text) {
   const label = $('hc-summary');
   if (label) label.textContent = text;
+}
+
+/** The overall pill from what the cards show: extensions and lyrics. */
+function updateOverallStatusFromCards() {
+  const lyricsDone = API_SOURCES.filter((s) => ['online', 'offline'].includes(apiStatusState.statuses[s.id]));
+  const lyricsOk = lyricsDone.filter((s) => apiStatusState.statuses[s.id] === 'online').length;
+  const extDone = extensionStatusRows.filter((row) => row.ok === true || row.ok === false);
+  const extOk = extDone.filter((row) => row.ok === true).length;
+  updateOverallStatus(lyricsOk + extOk, lyricsDone.length + extDone.length);
 }
 
 function updateOverallStatus(okCount, totalCount) {
@@ -975,6 +1343,9 @@ function checkAll() {
   });
   renderStatusGrids();
   updateStatusSummary('Checking all providers...');
+  // The extensions' own checks run alongside; they answer directly rather
+  // than through the pushed updateHealthResults().
+  checkExtensions().then(() => updateOverallStatusFromCards());
   if (window.pywebview?.api?.run_health_check) {
     window.pywebview.api.run_health_check(sources).catch(() => {
       setFetchingState('hide');
@@ -1069,7 +1440,7 @@ let trackRenderToken = 0;
 let currentUrl     = '';
 let currentItemType = 'ALBUM'; // ALBUM, TRACK, ARTIST, PLAYLIST
 let queue          = [];
-let queueStats     = { downloaded:'0.00 MB', speed:'0.00 MB/s' };
+let queueStats     = { downloaded:'0.00 MB', speed:'0.0 MB/s', eta:'' };
 let isDownloading  = false;
 let queueStartTime = null;
 let queueDurationInterval = null;
@@ -1197,12 +1568,20 @@ window.app_set_metadata = (data) => {
       d.artist_url,
       d.artists_data
     );
+    g_artistConcerts = Array.isArray(d.artist_concerts) ? d.artist_concerts : [];
+    renderConcertsButton(d.artist);
   } catch(e) {}
 };
 window.updateFolderLabel = (path) => {
   $('folder-path').textContent = path; $('folder-path').title = path;
 };
     let currentDownloadToastId = null;
+    let downloadToastMuted = false;
+    // Hidden quietly: no "closed by the user" mute when the app removes it.
+    window.dismissDownloadToast = () => {
+      if (currentDownloadToastId) toastMgr.dismiss(currentDownloadToastId);
+      currentDownloadToastId = null;
+    };
 
     window.app_update_download_stats = (payload) => {
       try {
@@ -1210,19 +1589,35 @@ window.updateFolderLabel = (path) => {
         if (!data) return;
         
         queueStats.downloaded = `${Number(data.total_downloaded || 0).toFixed(2)} MB`;
-        queueStats.speed = `${Number(data.current_speed || 0).toFixed(2)} MB/s`;
+        // One decimal, as Mornye shows it; the ETA is the backend's
+        // (core/progress.py estimate_eta_seconds): remaining bytes over the
+        // current speed, only when the size is known and under an hour.
+        queueStats.speed = `${Number(data.current_speed || 0).toFixed(1)} MB/s`;
+        queueStats.eta = formatEta(data.eta_seconds);
 
-        if (isDownloading) {
+        // The Queue page already shows all of this (live card + bottom bar),
+        // so the toast would only cover the list there. Elsewhere it stays,
+        // but the user can close it and it stays closed for this run.
+        const onQueuePage = $('view-queue')?.classList.contains('active');
+        if (currentDownloadToastId && !document.getElementById(currentDownloadToastId)) {
+          currentDownloadToastId = null;
+          downloadToastMuted = true;
+        }
+        if (onQueuePage && currentDownloadToastId) dismissDownloadToast();
+        if (isDownloading && !onQueuePage && !downloadToastMuted) {
           const activeItem = queue.find(q => q.status === 'active');
           if (activeItem) {
             // Plain text, not an HTML fragment: toastMgr's rendering path
             // escapes the message (see toast-system.js escapeHtml), so
             // markup passed here would show up as literal tags instead of
             // being rendered.
-            const msg = `${activeItem.title} — ${activeItem.progress}% · Speed: ${queueStats.speed}`;
+            const msg = `${activeItem.title} — ${activeItem.progress}% · ${queueStats.speed}`
+              + (queueStats.eta ? ` · ${queueStats.eta} left` : '');
 
             if (!currentDownloadToastId) {
-              currentDownloadToastId = toastMgr.loading(msg, { title: 'Downloading Tracks...' });
+              currentDownloadToastId = toastMgr.loading(msg, {
+                title: 'Downloading Tracks...', dismissible: true, className: 'toast-compact',
+              });
             } else {
               // Update il testo del toast esistente
               const toastEl = document.getElementById(currentDownloadToastId);
@@ -1301,15 +1696,13 @@ window.app_download_finished = (success = true, indices = null) => {
     activeItems.forEach(qi => updateQueueItem(qi, success ? 'done' : 'error', success ? 100 : 0));
   }
 
-  if (currentDownloadToastId) {
-     toastMgr.dismiss(currentDownloadToastId);
-     currentDownloadToastId = null;
-  }
+  dismissDownloadToast();
   
   // Check if there are still any downloads running concurrently
   const stillActive = queue.some(q => q.status === 'active');
   if (!stillActive) {
     isDownloading = false;
+    downloadToastMuted = false;
     resetQueueDuration();
     setStatus(success ? 'Download complete! ✓' : 'Error during download.');
     logMessage(success ? 'All downloads finished.' : 'Download failed.', success ? 'ok' : 'error');
@@ -1511,6 +1904,61 @@ function artistsCreditHtml(artistsData, joinedNames, fallbackUrl) {
 let g_albumArtistUrl = '';
 let g_albumArtistsData = [];
 
+// "See more…" toggle for long artist bios. The bio is line-clamped in CSS; the
+// button only shows while the text is actually truncated (or already expanded),
+// and is re-evaluated on resize since the card may be hidden when this runs.
+let _bioObserver = null;
+function setupBioToggle(subtitle, enabled) {
+  let btn = document.getElementById('artist-bio-toggle');
+  if (_bioObserver) { _bioObserver.disconnect(); _bioObserver = null; }
+  if (!enabled) { btn?.remove(); return; }
+  if (!btn) {
+    btn = document.createElement('button');
+    btn.id = 'artist-bio-toggle';
+    btn.type = 'button';
+    btn.className = 'artist-bio-toggle';
+    subtitle.insertAdjacentElement('afterend', btn);
+  }
+  btn.onclick = () => {
+    const expanded = subtitle.classList.toggle('expanded');
+    btn.textContent = expanded ? 'See less' : 'See more…';
+    btn.setAttribute('aria-expanded', String(expanded));
+  };
+  btn.textContent = 'See more…';
+  btn.setAttribute('aria-expanded', 'false');
+  btn.hidden = true;
+  const update = () => {
+    if (!subtitle.clientHeight) return; // card not laid out yet
+    const expanded = subtitle.classList.contains('expanded');
+    btn.hidden = !(expanded || subtitle.scrollHeight > subtitle.clientHeight + 1);
+  };
+  if (typeof ResizeObserver !== 'undefined') {
+    _bioObserver = new ResizeObserver(update);
+    _bioObserver.observe(subtitle);
+  }
+  requestAnimationFrame(update);
+}
+
+// Providers join the © and ℗ lines with " · "; when both say the same thing
+// show it once (mirrors collapse_copyright in core/models.py).
+function collapseCopyright(value) {
+  const mark = /^\s*(?:[©℗]|\([cp]\))\s*/i;
+  const parts = String(value || '').split(' · ').map(p => p.trim()).filter(Boolean);
+  if (parts.length < 2) return String(value || '').trim();
+  const seen = new Map();
+  const marks = new Set();
+  for (const part of parts) {
+    const m = part.match(mark);
+    if (m) marks.add(m[0].trim().toUpperCase());
+    const key = part.replace(mark, '').toLowerCase().split(/\s+/).join(' ');
+    if (!seen.has(key)) seen.set(key, part);
+  }
+  if (seen.size === 1 && marks.has('©') && marks.has('℗')) {
+    return '©℗ ' + [...seen.values()][0].replace(mark, '');
+  }
+  return [...seen.values()].join(' · ');
+}
+
 function setAlbumCard(title, artist, coverUrl, quality, description, followers, owner, ownerAvatar, source, artistListeners, artistRank, artistVerified, artistBiography, releaseDate, trackCount, artistUrl, artistsData) {
   g_albumReleaseDate = releaseDate || '';
   g_albumTrackCount = trackCount || 0;
@@ -1574,6 +2022,7 @@ function setAlbumCard(title, artist, coverUrl, quality, description, followers, 
     subtitle.className = '';
     subtitle.style.display = (description || quality) ? '' : 'none';
   }
+  setupBioToggle(subtitle, isArtistCard);
 
   const ownerEl = $('album-owner');
   const followersEl = $('album-followers');
@@ -1808,7 +2257,7 @@ function updateAlbumMeta(trackCount) {
       ['Total time', formatLongDuration(totalMs)],
       ['Label', t0.publisher || t0.label],
       ['UPC', t0.upc],
-      ['Copyright', t0.copyright],
+      ['Copyright', collapseCopyright(t0.copyright)],
     ]);
   } else if (badgeType !== 'TRACK') {
     // ARTIST / SEARCH — showSingleTrackCard owns the TRACK case.
@@ -1865,7 +2314,8 @@ function showSingleTrackCard(t) {
     ['Genre', t.genre],
     ['ISRC', t.isrc],
     ['Label', t.publisher || t.label],
-    ['Copyright', t.copyright],
+    ['UPC', t.upc],
+    ['Copyright', collapseCopyright(t.copyright)],
   ]);
 
   // Bottoni azione specifici per la track
@@ -2032,10 +2482,63 @@ function renderAlbumTech(rows) {
   });
   el.innerHTML = clean.map(([k, v]) => {
     const val = String(v);
+    const barcode = k === 'UPC' ? retailBarcodeSvg(val) : '';
+    if (barcode) {
+      return `<div class="tech-row"><div class="tech-k">${escHtml(k)}</div>` +
+        `<button type="button" class="tech-barcode" data-copy="${escHtml(val)}" ` +
+        `title="Click to copy ${escHtml(val)}" aria-label="UPC ${escHtml(val)}, click to copy">` +
+        `${barcode}<span class="tech-barcode-num">${escHtml(val)}</span></button></div>`;
+    }
     return `<div class="tech-row"><div class="tech-k">${escHtml(k)}</div>` +
       `<div class="tech-v" title="${escHtml(val)}">${escHtml(val)}</div></div>`;
   }).join('');
   el.classList.toggle('hidden', clean.length === 0);
+}
+
+// Clicking a rendered barcode copies the number it encodes.
+document.addEventListener('click', (e) => {
+  const btn = e.target.closest?.('.tech-barcode');
+  if (!btn) return;
+  const text = btn.dataset.copy || '';
+  if (navigator.clipboard?.writeText) {
+    navigator.clipboard.writeText(text).then(
+      () => toastMgr.success('UPC copied'),
+      () => toastMgr.warning('Could not copy the UPC'));
+  }
+});
+
+// UPC-A (12 digits) / EAN-13 (13 digits) as an inline SVG, like the mobile
+// app's metadata screen. Anything that is not a valid retail code (wrong
+// length, bad check digit) returns '' and the caller shows plain text.
+const _EAN_L = ['0001101','0011001','0010011','0111101','0100011','0110001','0101111','0111011','0110111','0001011'];
+const _EAN_G = ['0100111','0110011','0011011','0100001','0011101','0111001','0000101','0010001','0001001','0010111'];
+const _EAN_R = ['1110010','1100110','1101100','1000010','1011100','1001110','1010000','1000100','1001000','1110100'];
+const _EAN_PARITY = ['LLLLLL','LLGLGG','LLGGLG','LLGGGL','LGLLGG','LGGLLG','LGGGLL','LGLGLG','LGLGGL','LGGLGL'];
+
+function retailBarcodeSvg(value) {
+  const digits = String(value || '').replace(/[\s-]/g, '');
+  if (!/^\d{12,13}$/.test(digits)) return '';
+  const ean = digits.length === 12 ? '0' + digits : digits;
+  const d = [...ean].map(Number);
+  const sum = d.slice(0, 12).reduce((a, n, i) => a + n * (i % 2 ? 3 : 1), 0);
+  if ((10 - (sum % 10)) % 10 !== d[12]) return '';
+  const parity = _EAN_PARITY[d[0]];
+  let modules = '101';
+  for (let i = 0; i < 6; i++) modules += (parity[i] === 'L' ? _EAN_L : _EAN_G)[d[i + 1]];
+  modules += '01010';
+  for (let i = 7; i < 13; i++) modules += _EAN_R[d[i]];
+  modules += '101';
+  const quiet = 9;
+  let path = '';
+  for (let i = 0; i < modules.length; ) {
+    if (modules[i] !== '1') { i++; continue; }
+    let j = i;
+    while (modules[j] === '1') j++;
+    path += `M${quiet + i} 0h${j - i}v1h-${j - i}z`;
+    i = j;
+  }
+  return `<svg class="tech-barcode-svg" viewBox="0 0 ${modules.length + quiet * 2} 1" ` +
+    `preserveAspectRatio="none" aria-hidden="true"><path d="${path}"/></svg>`;
 }
 
 function injectArtistTabs(tracks) {
@@ -2272,7 +2775,7 @@ function renderTracks(tracks, page = 1) {
         ? `<button class="ta-btn ta-link" data-tip="Open in Spotify" onclick="openExternal(${globalIndex})">
              <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/><polyline points="15 3 21 3 21 9"/><line x1="10" y1="14" x2="21" y2="3"/></svg>
            </button>`
-        : `<button class="ta-btn" data-tip="No link" disabled style="opacity:.3">
+        : `<button class="ta-btn" data-tip="No link" disabled style="opacity:.3;">
              <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/><polyline points="15 3 21 3 21 9"/><line x1="10" y1="14" x2="21" y2="3"/></svg>
            </button>`;
 
@@ -3011,10 +3514,10 @@ function renderCodeResults(results) {
     const row = document.createElement('div');
     row.className = 'track-row';
     row.id = `code-row-${idx}`;
-    const pathHtml = `<div style="font-family: 'JetBrains Mono', monospace; color: var(--text2); font-size:12px;">${escHtml(r.path)}:${r.line}</div>`;
-    const snippet = `<pre style="white-space:pre-wrap;margin:6px 0 0;color:var(--text);font-size:13px;">${escHtml(r.snippet)}</pre>`;
+    const pathHtml = `<div class="u-ff-jetbrains-mono-monospace u-c-text2 u-fs-12">${escHtml(r.path)}:${r.line}</div>`;
+    const snippet = `<pre class="u-ws-pre-wrap u-m-6-0-0 u-c-text u-fs-13">${escHtml(r.snippet)}</pre>`;
     row.innerHTML = `
-      <div style="padding:10px 12px; grid-column: 1 / -1;">
+      <div class="u-p-10-12 u-grid-column-1-n1">
         ${pathHtml}
         ${snippet}
       </div>
@@ -3201,18 +3704,93 @@ function onSearchResultClick(url) {
   onFetch();
 }
 
+// ── Error states ─────────────────────────────────────────────────────────────
+// Turns a backend error into something a person can act on. The commonest one
+// on a fresh install is a missing extension ("The optional utilities extension
+// is not installed; '…' requires 'utilities.sflx' …"): that is not a network
+// problem, and saying "check your connection" sent people the wrong way.
+function describeError(message, what) {
+  const text = String(message || '').trim();
+  const missing = text.match(/optional (\S+) extension is not installed/i)
+    || text.match(/requires '([\w-]+)\./i);
+  if (missing || /no (provider|extension)s? (is |are )?installed/i.test(text)) {
+    const name = missing ? missing[1] : '';
+    const pretty = name ? name.charAt(0).toUpperCase() + name.slice(1) : '';
+    return {
+      kind: 'setup',
+      title: pretty ? `${pretty} extension needed` : 'No extension installed',
+      body: `${what} runs through extensions, and ${pretty ? `the ${pretty} one` : 'none'} is installed yet. `
+        + 'Add one from Settings → Extensions, then try again.',
+      action: { label: 'Open Extensions', onclick: 'openExtensionsSettings()' },
+      detail: text,
+    };
+  }
+  if (/does not implement \w+\(\)|No method: /i.test(text)) {
+    return {
+      kind: 'error',
+      title: `${what} is not available here`,
+      body: 'The extension behind this source has no such feature. Pick another source, or update the extension from Settings → Extensions.',
+      action: { label: 'Open Extensions', onclick: 'openExtensionsSettings()' },
+      detail: text,
+    };
+  }
+  if (/timed? ?out|network|connection|ENOTFOUND|getaddrinfo|unreachable/i.test(text)) {
+    return {
+      kind: 'network',
+      title: 'Could not reach the service',
+      body: `${what} needs a connection, and the request did not get through. Check that you are online, then retry.`,
+      detail: text,
+    };
+  }
+  return {
+    kind: 'error',
+    title: `${what} failed`,
+    body: text ? 'The provider answered with an error. The details are below and in Logs.' : 'Something went wrong. The details are in Logs.',
+    detail: text,
+  };
+}
+
+function errorStateHTML(info, retry) {
+  const icon = info.kind === 'setup'
+    ? '<path d="M12 2v4"/><path d="M12 18v4"/><path d="m4.93 4.93 2.83 2.83"/><path d="m16.24 16.24 2.83 2.83"/><path d="M2 12h4"/><path d="M18 12h4"/><circle cx="12" cy="12" r="3"/>'
+    : info.kind === 'network'
+      ? '<path d="M5 12.55a11 11 0 0 1 14.08 0"/><path d="M1.42 9a16 16 0 0 1 21.16 0"/><path d="M8.53 16.11a6 6 0 0 1 6.95 0"/><line x1="12" y1="20" x2="12.01" y2="20"/><line x1="2" y1="2" x2="22" y2="22"/>'
+      : '<circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/>';
+  const buttons = [
+    info.action ? `<button type="button" class="act-btn primary" onclick="${info.action.onclick}">${escHtml(info.action.label)}</button>` : '',
+    retry ? `<button type="button" class="act-btn secondary" onclick="${retry}">Try again</button>` : '',
+  ].join('');
+  return `<div class="error-state ${info.kind}" role="alert">
+    <div class="es-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">${icon}</svg></div>
+    <div class="es-title">${escHtml(info.title)}</div>
+    <p class="es-body">${escHtml(info.body)}</p>
+    ${buttons ? `<div class="es-actions">${buttons}</div>` : ''}
+    ${info.detail ? `<details class="es-detail"><summary>Technical details</summary><code>${escHtml(info.detail)}</code></details>` : ''}
+  </div>`;
+}
+
+function openExtensionsSettings() {
+  switchView('settings');
+  const btn = [...document.querySelectorAll('.stab')].find(b => b.textContent.trim() === 'Extensions');
+  if (btn) switchTab('extensions', btn);
+}
+
 window.app_handle_provider_search_error = function(message) {
   if (message && typeof message === 'object') {
     if (!isCurrentSearchRequest(message)) return;
     message = message.message;
   }
   clearSearchUI();
-  setFetchingState('error');
-  $('track-rows').innerHTML = `<div class="queue-empty">Provider search failed.</div>`;
+  // 'hide', not 'error': the card below says what happened, and the generic
+  // "Unable to retrieve data" toast on top of it said the same thing less well.
+  setFetchingState('hide');
+  const info = describeError(message, 'Search');
+  $('track-rows').innerHTML = errorStateHTML(info, info.kind === 'setup' ? '' : 'onFetch()');
   $('track-controls').classList.add('hidden');
   $('track-table-wrap').classList.remove('hidden');
-  setStatus('Provider search error.', false);
-  logMessage(`Provider search error: ${message}`, 'error');
+  setStatus(info.title + '.', false);
+  // Quiet: into the Logs panel, without a second toast for the same failure.
+  logMessage(`Provider search error: ${message}`, 'error-quiet');
   $('urlInput').disabled = false;
   $('fetchBtn').disabled = false;
 };
@@ -3311,7 +3889,7 @@ function renderRecent(hist) {
   // Artwork tiles, not the one-line rows renderRecentSearches() builds.
   grid.classList.remove('searches');
   if (!hist || !hist.length) {
-    grid.innerHTML = `<div style="grid-column:1/-1;">${emptyState(
+    grid.innerHTML = `<div class="u-grid-column-1-n1">${emptyState(
       'disc',
       'No recent fetches yet',
       'Paste a Spotify track, album or playlist link above — what you fetch shows up here.',
@@ -3411,9 +3989,16 @@ function addToQueue(indices) {
       // Deduped on the track's own identity, never on its position: a
       // second fetch puts a *different* track at index 0, and matching on
       // the index there silently refused to download it.
+      //
+      // And only within the list it came from. A track a different playlist
+      // already queued must not be dropped here: the backend downloads the
+      // list as a playlist (own folder + M3U) only when every one of its
+      // tracks is selected, so a playlist sharing songs with an earlier one
+      // lost them and fell back to loose files in the download folder.
+      const sameList = q => (q.source || '') === (currentUrl || '');
       const duplicate = spotifyId
-        ? queue.find(q => q.spotify_id === spotifyId)
-        : queue.find(q => q.index === realIndex && q.title === t.title);
+        ? queue.find(q => sameList(q) && q.spotify_id === spotifyId)
+        : queue.find(q => sameList(q) && q.index === realIndex && q.title === t.title);
       if (duplicate) {
         console.warn('Track already in queue', spotifyId || realIndex);
         skipped.push(duplicate);
@@ -3422,6 +4007,7 @@ function addToQueue(indices) {
       queue.push({
         id: itemId,
         spotify_id: spotifyId,
+        source: currentUrl || '',
         index: realIndex,
         title: t.title,
         artist: t.artist || t.artists || '',
@@ -3627,9 +4213,11 @@ function renderQueueNow() {
   if (!empty) {
     empty = document.createElement('div');
     empty.id = 'queue-empty';
+    empty.className = 'queue-empty';
     empty.innerHTML = `
-      <div class="q-icon">📥</div>
-      <div>No items in queue.<br>Add tracks to start downloading.</div>
+      <div class="q-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg></div>
+      <div class="q-title">Nothing downloading</div>
+      <div class="q-hint">Press Download on a track, album or playlist — or Start on the queue above.</div>
     `;
   }
 
@@ -3654,9 +4242,13 @@ function renderQueueNow() {
   $('queue-clear-filters')?.classList.toggle('hidden', !queueFilterStatus && !queueSearch);
 
   const dock = $('queue-dock');
+  // Something in the live list: the empty staged-queue placeholder above it
+  // shrinks to one line so "Downloading now" sits near the top.
+  $('view-queue')?.classList.toggle('has-live', queue.length > 0);
   if (queue.length === 0) {
-    queueStats = { downloaded:'0.00 MB', speed:'0.00 MB/s' };
+    queueStats = { downloaded:'0.00 MB', speed:'0.0 MB/s', eta:'' };
     if (dock) dock.classList.remove('visible');
+    document.body.classList.remove('has-dock');
     $('queue-drawer')?.classList.remove('open');
 
     empty.style.display = 'flex';
@@ -3684,6 +4276,8 @@ function renderQueueNow() {
 
   empty.style.display = 'none';
   if (dock) dock.classList.add('visible');
+  // Drives the bottom padding of #content (styles.css) under the bar.
+  document.body.classList.add('has-dock');
 
   // Filtering happens here, not over the rendered nodes: the counts above
   // must keep describing the whole queue (that is what makes them useful as
@@ -3749,6 +4343,8 @@ function renderQueueNow() {
   const qsbSpeed = $('qsb-speed');
   if (qsbDownloaded) qsbDownloaded.textContent = queueStats.downloaded;
   if (qsbSpeed) qsbSpeed.textContent = queueStats.speed;
+  const qsbEta = $('qsb-eta');
+  if (qsbEta) qsbEta.textContent = queueStats.eta || '—';
 
   // Sync the Dock indicators
   const downloaded = $('qd-downloaded');
@@ -3761,7 +4357,7 @@ function renderQueueNow() {
     const rate = parseFloat(queueStats.speed);
     const active = queue.some(q => q.status === 'active');
     speed.textContent = rate > 0
-      ? queueStats.speed
+      ? queueStats.speed + (queueStats.eta ? ` · ${queueStats.eta} left` : '')
       : active
         ? `Downloading ${done + 1} of ${queue.length}…`
         : `${done} of ${queue.length} done`;
@@ -3774,11 +4370,327 @@ function renderQueueNow() {
   syncTrackRowsWithQueue();
 }
 
+// The queue is a page now (Queue in the sidebar): the bottom bar and every
+// old "open the drawer" call land there.
 function toggleQueueDrawer() {
-  const drawer = $('queue-drawer');
-  if (!drawer) return;
-  drawer.classList.toggle('open');
-  if (drawer.classList.contains('open')) loadFailedTracks();
+  switchView('queue');
+  loadFailedTracks();
+}
+
+// ── Queue page: staged items ────────────────────────────────────────────────
+let stagedState = { items: [], counts: {}, running: false };
+let stagedKind = '';
+
+const KIND_META = {
+  track:    { label: 'Track',    icon: '<path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/>' },
+  album:    { label: 'Album',    icon: '<circle cx="12" cy="12" r="10"/><circle cx="12" cy="12" r="3"/>' },
+  playlist: { label: 'Playlist', icon: '<path d="M21 15V6"/><path d="M18.5 18a2.5 2.5 0 1 0 0-5 2.5 2.5 0 0 0 0 5Z"/><path d="M12 12H3"/><path d="M16 6H3"/><path d="M12 18H3"/>' },
+  artist:   { label: 'Artist',   icon: '<circle cx="12" cy="8" r="4"/><path d="M4 21v-1a6 6 0 0 1 6-6h4a6 6 0 0 1 6 6v1"/>' },
+};
+const STATUS_META = {
+  pending: { label: 'Waiting',     cls: 'queued' },
+  running: { label: 'Downloading', cls: 'active' },
+  done:    { label: 'Done',        cls: 'done' },
+  failed:  { label: 'Failed',      cls: 'failed' },
+};
+
+// "~42s" / "~3m05s" — the same format as core/progress.format_eta and
+// Mornye's queue labels. Empty when there is no estimate.
+function formatEta(seconds) {
+  const s = Math.round(Number(seconds) || 0);
+  if (s <= 0) return '';
+  if (s < 60) return `~${s}s`;
+  return `~${Math.floor(s / 60)}m${String(s % 60).padStart(2, '0')}s`;
+}
+
+function timeAgo(seconds) {
+  const t = Number(seconds) || 0;
+  if (!t) return '';
+  const diff = Math.max(0, Date.now() / 1000 - t);
+  if (diff < 60) return 'just now';
+  if (diff < 3600) return `${Math.floor(diff / 60)} min ago`;
+  if (diff < 86400) return `${Math.floor(diff / 3600)} h ago`;
+  if (diff < 86400 * 7) return `${Math.floor(diff / 86400)} d ago`;
+  return new Date(t * 1000).toLocaleDateString();
+}
+
+function formatSize(bytes) {
+  const b = Number(bytes) || 0;
+  if (!b) return '';
+  const units = ['B', 'KB', 'MB', 'GB'];
+  let v = b, u = 0;
+  while (v >= 1024 && u < units.length - 1) { v /= 1024; u++; }
+  return `${v.toFixed(v >= 100 || u === 0 ? 0 : 1)} ${units[u]}`;
+}
+
+async function loadStaged() {
+  if (!window.pywebview?.api?.get_staged_queue) return;
+  try {
+    stagedState = await window.pywebview.api.get_staged_queue() || stagedState;
+  } catch (e) { /* keep what is shown */ }
+  renderStaged();
+}
+
+window.app_staged_queue_changed = function (state) {
+  if (state && Array.isArray(state.items)) stagedState = state;
+  renderStaged();
+};
+
+function setStagedKind(kind) {
+  stagedKind = kind || '';
+  document.querySelectorAll('#view-queue .seg-tab').forEach(tab => {
+    const on = tab.dataset.kind === stagedKind;
+    tab.classList.toggle('active', on);
+    tab.setAttribute('aria-selected', String(on));
+  });
+  renderStaged();
+}
+
+function visibleStaged() {
+  const q = ($('sq-search')?.value || '').trim().toLowerCase();
+  const status = $('sq-status')?.value || '';
+  return (stagedState.items || []).filter(item =>
+    (!stagedKind || item.kind === stagedKind)
+    && (!status || item.status === status)
+    && (!q || `${item.title} ${item.subtitle}`.toLowerCase().includes(q)));
+}
+
+function renderStaged() {
+  const items = stagedState.items || [];
+  const counts = { '': items.length, ...(stagedState.counts || {}) };
+  for (const kind of ['', 'track', 'album', 'playlist', 'artist']) {
+    const el = $(`sq-count-${kind || 'all'}`);
+    if (el) el.textContent = counts[kind] || 0;
+  }
+  const pending = items.filter(i => i.status === 'pending').length;
+  const badge = $('nav-queue-badge');
+  if (badge) { badge.textContent = pending; badge.classList.toggle('hidden', !pending); }
+  const startAll = $('sq-start-all');
+  if (startAll) startAll.disabled = !pending;
+
+  const list = $('sq-list');
+  if (!list) return;
+  const shown = visibleStaged();
+  list.classList.toggle('is-empty', !items.length);
+  if (!shown.length) {
+    list.innerHTML = items.length
+      ? emptyState('disc', 'Nothing matches', 'Try another type, status or search.')
+      : emptyState('disc', 'The queue is empty',
+          'Use Add to queue on a track, album, playlist or discography, then press Start.');
+    return;
+  }
+  list.innerHTML = shown.map(item => {
+    const kind = KIND_META[item.kind] || KIND_META.album;
+    const st = STATUS_META[item.status] || STATUS_META.pending;
+    const cover = item.cover
+      ? `<img src="${escHtml(item.cover)}" alt="" loading="lazy">`
+      : `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">${kind.icon}</svg>`;
+    const meta = [kind.label, `${item.track_count} track${item.track_count === 1 ? '' : 's'}`, `added ${timeAgo(item.added_at)}`]
+      .filter(Boolean).join(' · ');
+    const actions = [
+      item.status === 'pending' ? `<button type="button" class="row-btn accent" title="Start" onclick="startStagedOne('${item.id}')"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="6 4 20 12 6 20 6 4"/></svg></button>` : '',
+      (item.status === 'failed' || item.status === 'done') ? `<button type="button" class="row-btn" title="Queue again" onclick="retryStaged('${item.id}')"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/></svg></button>` : '',
+      item.status !== 'running' ? `<button type="button" class="row-btn" title="Remove" onclick="removeStaged('${item.id}')"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg></button>` : '',
+    ].join('');
+    return `<div class="page-row status-${item.status}">
+      <div class="pr-cover">${cover}</div>
+      <div class="pr-main">
+        <div class="pr-title">${escHtml(item.title)}</div>
+        <div class="pr-sub">${escHtml(item.subtitle || (item.preview || []).join(', '))}</div>
+        <div class="pr-meta">${escHtml(meta)}${item.error ? ` · <span class="pr-error">${escHtml(item.error)}</span>` : ''}</div>
+      </div>
+      <span class="status-pill ${st.cls}">${item.status === 'running' ? '<i class="pill-spinner"></i>' : ''}${st.label}</span>
+      <div class="pr-actions">${actions}</div>
+    </div>`;
+  }).join('');
+}
+
+async function addToStagedQueue() {
+  if (!window.pywebview?.api?.add_to_staged_queue) return;
+  const checked = [...document.querySelectorAll('.track-cb:checked')].map(cb => parseInt(cb.value));
+  const indices = checked.length ? checked : currentTracks.map((_, i) => i);
+  if (!indices.length) { setStatus('No tracks loaded.'); return; }
+  const coverImg = document.querySelector('#album-cover img');
+  const bg = $('album-cover')?.style.backgroundImage || '';
+  const info = {
+    kind: detectUrlType(currentUrl) || (indices.length === 1 ? 'track' : 'album'),
+    title: ($('album-title')?.textContent || '').trim(),
+    subtitle: ($('album-artist')?.textContent || '').trim().replace(/^—$/, ''),
+    cover: coverImg?.src || (bg.match(/url\(["']?(.*?)["']?\)/) || [])[1] || '',
+    source_url: currentUrl || '',
+  };
+  try {
+    const res = await window.pywebview.api.add_to_staged_queue(indices, info);
+    if (res?.ok) {
+      showToast(`Added "${res.item.title}" to the queue (${res.item.track_count} track${res.item.track_count === 1 ? '' : 's'}).`);
+      logMessage(`Queued for later: ${res.item.title}`, 'ok');
+    } else {
+      showToast(res?.error || 'Could not add to the queue.', 'error');
+    }
+  } catch (e) {
+    showToast('Could not add to the queue: ' + e, 'error');
+  }
+}
+
+async function startStaged(onlyShown) {
+  if (!window.pywebview?.api?.start_staged_items) return;
+  const ids = onlyShown ? visibleStaged().filter(i => i.status === 'pending').map(i => i.id) : [];
+  if (onlyShown && !ids.length) { showToast('Nothing waiting among the items shown.', 'info'); return; }
+  const res = await window.pywebview.api.start_staged_items(ids, buildConfig());
+  if (res?.ok) showToast(`Starting ${res.started} item${res.started === 1 ? '' : 's'}.`);
+  else showToast(res?.error || 'Nothing to start.', 'info');
+  loadStaged();
+}
+
+async function startStagedOne(id) {
+  const res = await window.pywebview?.api?.start_staged_items?.([id], buildConfig());
+  if (res && !res.ok) showToast(res.error || 'Could not start it.', 'error');
+  loadStaged();
+}
+
+async function removeStaged(id) {
+  await window.pywebview?.api?.remove_staged_items?.([id]);
+  loadStaged();
+}
+
+async function retryStaged(id) {
+  await window.pywebview?.api?.retry_staged_items?.([id]);
+  loadStaged();
+}
+
+async function clearStaged(scope) {
+  if (scope === 'all' && !confirm('Remove everything waiting in the queue? Downloads in progress keep going.')) return;
+  await window.pywebview?.api?.clear_staged_queue?.(scope);
+  loadStaged();
+}
+
+// ── History page ────────────────────────────────────────────────────────────
+let historyTab = 'downloads';
+let historySearchTimer = null;
+
+function setHistoryTab(tab) {
+  historyTab = tab;
+  document.querySelectorAll('#view-history .seg-tab').forEach(btn => {
+    const on = btn.dataset.tab === tab;
+    btn.classList.toggle('active', on);
+    btn.setAttribute('aria-selected', String(on));
+  });
+  const search = $('hist-search');
+  if (search) search.placeholder = tab === 'downloads' ? 'Search downloads…' : 'Search fetched links…';
+  $('hist-sort-wrap')?.classList.toggle('hidden', tab !== 'downloads');
+  loadHistory();
+}
+
+function onHistorySearch() {
+  clearTimeout(historySearchTimer);
+  historySearchTimer = setTimeout(loadHistory, 180);
+}
+
+async function loadHistory() {
+  const list = $('hist-list');
+  if (!list || !window.pywebview?.api) return;
+  const q = ($('hist-search')?.value || '').trim();
+  try {
+    if (historyTab === 'downloads') {
+      const res = await window.pywebview.api.get_download_history(q, $('hist-sort')?.value || 'newest', 500);
+      renderDownloadHistory(res?.items || [], res?.totals || {}, q);
+    } else {
+      const hist = await window.pywebview.api.get_history() || [];
+      const ql = q.toLowerCase();
+      renderFetchHistory(hist.filter(h => !ql || `${h.label || ''} ${h.artist || ''} ${h.url || ''}`.toLowerCase().includes(ql)), q);
+    }
+  } catch (e) {
+    list.innerHTML = errorStateHTML(describeError(String(e), 'History'), 'loadHistory()');
+  }
+}
+
+function renderDownloadHistory(items, totals, q) {
+  const list = $('hist-list');
+  const tot = $('hist-totals');
+  if (tot) tot.textContent = totals.tracks ? `${totals.tracks} tracks · ${formatSize(totals.bytes)}` : '';
+  if (!items.length) {
+    list.innerHTML = q
+      ? emptyState('disc', 'No downloads match', 'Try a different title, artist or album.')
+      : emptyState('disc', 'No download history yet', 'Tracks you download show up here.');
+    return;
+  }
+  list.innerHTML = items.map(r => {
+    const meta = [r.provider, r.format ? r.format.toUpperCase() : '', formatSize(r.bytes), timeAgo(r.downloaded_at)]
+      .filter(Boolean).join(' · ');
+    return `<div class="page-row${r.success ? '' : ' status-failed'}">
+      <div class="pr-cover"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">${KIND_META.track.icon}</svg></div>
+      <div class="pr-main">
+        <div class="pr-title">${escHtml(r.title || 'Untitled')}</div>
+        <div class="pr-sub">${escHtml([r.artist, r.album].filter(Boolean).join(' · '))}</div>
+        <div class="pr-meta" title="${escHtml(r.file_path || '')}">${escHtml(meta)}</div>
+      </div>
+      ${r.success ? '' : '<span class="status-pill failed">Failed</span>'}
+      <div class="pr-actions">
+        <button type="button" class="row-btn" title="Remove from history" onclick="removeDownloadHistory(${Number(r.id)})"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg></button>
+      </div>
+    </div>`;
+  }).join('');
+}
+
+function renderFetchHistory(items, q) {
+  const list = $('hist-list');
+  const tot = $('hist-totals');
+  if (tot) tot.textContent = items.length ? `${items.length} link${items.length === 1 ? '' : 's'}` : '';
+  if (!items.length) {
+    list.innerHTML = q
+      ? emptyState('disc', 'No fetched links match', 'Try a different name.')
+      : emptyState('disc', 'Nothing fetched yet', 'Links you open on Home show up here.');
+    return;
+  }
+  list.innerHTML = items.map((h, idx) => {
+    const kind = h.url_type || detectUrlType(h.url || '');
+    const km = KIND_META[kind] || KIND_META.album;
+    const cover = h.cover
+      ? `<img src="${escHtml(h.cover)}" alt="" loading="lazy">`
+      : `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">${km.icon}</svg>`;
+    const meta = [km.label, h.track_count ? `${h.track_count} tracks` : '', timeAgo(h.at)].filter(Boolean).join(' · ');
+    return `<div class="page-row clickable" data-idx="${idx}" title="Open this link again">
+      <div class="pr-cover">${cover}</div>
+      <div class="pr-main">
+        <div class="pr-title">${escHtml(h.label || h.url || '—')}</div>
+        <div class="pr-sub">${escHtml(h.artist || '')}</div>
+        <div class="pr-meta">${escHtml(meta)}</div>
+      </div>
+      <div class="pr-actions">
+        <button type="button" class="row-btn" title="Remove from history" data-remove="${idx}"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg></button>
+      </div>
+    </div>`;
+  }).join('');
+  list.querySelectorAll('.page-row.clickable').forEach(row => {
+    const h = items[Number(row.dataset.idx)];
+    row.addEventListener('click', (ev) => {
+      if (ev.target.closest('[data-remove]')) {
+        ev.stopPropagation();
+        window.pywebview?.api?.remove_history_item?.(h.url);
+        setTimeout(() => { loadHistory(); window.pywebview?.api?.get_history?.().then(renderRecent); }, 150);
+        return;
+      }
+      switchView('home');
+      $('urlInput').value = normalizeHistoryUrl(h.url || '');
+      onFetch();
+    });
+  });
+}
+
+async function removeDownloadHistory(id) {
+  await window.pywebview?.api?.remove_download_history?.([id]);
+  loadHistory();
+}
+
+async function clearHistory() {
+  const what = historyTab === 'downloads' ? 'the download history (your files stay where they are)' : 'the list of fetched links';
+  if (!confirm(`Clear ${what}?`)) return;
+  if (historyTab === 'downloads') await window.pywebview?.api?.clear_download_history?.();
+  else {
+    await window.pywebview?.api?.clear_fetch_history?.();
+    window.pywebview?.api?.get_history?.().then(renderRecent);
+  }
+  loadHistory();
 }
 
 // ── Tracks still missing ─────────────────────────────────────────────────
@@ -3890,8 +4802,8 @@ function updateQueueItem(qi, status, progress) {
 }
 
 function clearQueue() {
-  queue = []; isDownloading = false;
-  queueStats = { downloaded:'0.00 MB', speed:'0.00 MB/s' };
+  queue = []; isDownloading = false; downloadToastMuted = false;
+  queueStats = { downloaded:'0.00 MB', speed:'0.0 MB/s', eta:'' };
   resetQueueDuration();
   renderQueue();
   setStatus('Queue cleared.');
@@ -4163,7 +5075,7 @@ async function onFetch() {
           setStatus(`Searching "${url}"...`, true);
         })
         .catch((e) => {
-          setStatus('Provider search error.', false);
+          setStatus(describeError(String(e), 'Search').title + '.', false);
           logMessage('Search error: ' + e, 'error');
           setFetchingState('error');
         });
@@ -4229,6 +5141,7 @@ function buildConfig() {
     use_artist_subfolders:  $('config-artist-sub').checked,
     use_album_subfolders:   $('config-album-sub').checked,
     create_playlist_subfolders: $('config-playlist-sub') ? $('config-playlist-sub').checked : true,
+    library_scan_dirs:      $('config-library-scan-dirs')?.value.trim() || '',
     first_artist_only:       $('config-first-artist').checked,
     artist_separator:        $('config-artist-separator')?.value.trim() || null,
     transcode_to:           $('config-transcode')?.value || 'none',
@@ -4239,8 +5152,7 @@ function buildConfig() {
     track_max_retries:      parseInt($('config-retries').value) || 0,
     post_download_action:   $('config-post-action').value,
     post_download_command:  $('config-post-cmd')?.value?.trim() || '',
-    qobuz_local_api_url:    $('config-qobuz-local-api').value.trim() || null,
-    tidal_custom_api:       $('config-tidal-api').value.trim()  || null,
+    extension_quality:      collectExtensionQuality(),
     acoustid_api_key:       $('config-acoustid-key')?.value.trim() || '',
     loop:                   parseInt($('config-loop').value) || null,
     log_level:              $('config-loglevel').value,
@@ -4261,10 +5173,7 @@ async function loadNetworkDestinations() {
     jobSelect.replaceChildren(new Option('Local / mounted folder', ''));
     profileSelect.replaceChildren(new Option('New destination…', ''));
     for (const profile of networkDestinations) {
-      const target = profile.type === 'webdav'
-        ? profile.url
-        : `${profile.host}/${profile.share}`;
-      const label = `${profile.name} — ${target}`;
+      const label = `${profile.name} — ${networkDestinationTarget(profile)}`;
       jobSelect.add(new Option(label, profile.id));
       profileSelect.add(new Option(label, profile.id));
     }
@@ -4291,9 +5200,11 @@ function selectNetworkDestination() {
     $('network-destination-password').value = '';
     $('network-destination-timeout').value = '15';
     $('network-destination-encrypt').checked = false;
+    if ($('network-destination-method')) $('network-destination-method').value = 'PUT';
     updateNetworkDestinationFields();
     return;
   }
+  if ($('network-destination-method')) $('network-destination-method').value = profile.method || 'PUT';
   $('network-destination-type').value = profile.type || 'smb';
   $('network-destination-name').value = profile.name;
   $('network-destination-host').value = profile.host || '';
@@ -4308,18 +5219,48 @@ function selectNetworkDestination() {
   updateNetworkDestinationFields();
 }
 
+function networkDestinationTarget(profile) {
+  if (profile.type === 'webdav') return profile.url;
+  if (profile.type === 'http') return `${profile.method || 'PUT'} ${profile.url}`;
+  return `${profile.host}/${profile.share}`;
+}
+
+function networkDestinationProtocol(type) {
+  if (type === 'webdav') return 'WebDAV';
+  if (type === 'http') return 'HTTP(S) upload';
+  return 'SMB';
+}
+
 function updateNetworkDestinationFields() {
-  const isWebdav = $('network-destination-type')?.value === 'webdav';
+  const type = $('network-destination-type')?.value;
+  const isHttp = type === 'http';
+  // WebDAV and plain HTTP(S) upload both take a URL instead of a server + share.
+  const isWebdav = type === 'webdav' || isHttp;
   $('network-destination-host-field')?.classList.toggle('hidden', isWebdav);
   $('network-destination-share-field')?.classList.toggle('hidden', isWebdav);
   $('network-destination-url-field')?.classList.toggle('hidden', !isWebdav);
+  $('network-destination-method-field')?.classList.toggle('hidden', !isHttp);
   $('network-destination-domain')?.classList.toggle('hidden', isWebdav);
   $('network-destination-encryption')?.classList.toggle('hidden', isWebdav);
+  const urlLabel = $('network-destination-url-label');
+  const urlHint = $('network-destination-url-hint');
+  const urlInput = $('network-destination-url');
+  if (urlLabel) urlLabel.textContent = isHttp ? 'Upload URL (http:// or https://)' : 'WebDAV collection URL';
+  if (urlHint) {
+    urlHint.textContent = isHttp
+      ? 'Each file is sent here with its path appended, or in place of {path}. Use HTTPS when sending a password.'
+      : 'Use HTTPS when connecting over an untrusted network.';
+  }
+  if (urlInput) {
+    urlInput.placeholder = isHttp
+      ? 'https://nas.example.net/upload/{path}'
+      : 'https://cloud.example.net/remote.php/dav/files/user';
+  }
   const usernameLabel = $('network-destination-username')
     ?.closest('.network-destination-field')?.querySelector('span');
   if (usernameLabel) {
     usernameLabel.firstChild.textContent = isWebdav
-      ? 'Username'
+      ? (isHttp ? 'Username (optional, HTTP Basic)' : 'Username')
       : 'Username and optional domain';
   }
 }
@@ -4335,6 +5276,9 @@ function networkDestinationForm() {
   };
   if (profile.type === 'webdav') {
     profile.url = $('network-destination-url').value.trim();
+  } else if (profile.type === 'http') {
+    profile.url = $('network-destination-url').value.trim();
+    profile.method = $('network-destination-method').value || 'PUT';
   } else {
     profile.host = $('network-destination-host').value.trim();
     profile.share = $('network-destination-share').value.trim();
@@ -4377,7 +5321,7 @@ async function testNetworkDestination() {
   let id = $('network-destination-profile').value;
   if (!id) id = await saveNetworkDestination();
   if (!id) return;
-  const protocol = networkDestinationForm().type === 'webdav' ? 'WebDAV' : 'SMB';
+  const protocol = networkDestinationProtocol(networkDestinationForm().type);
   status.textContent = `Testing ${protocol} connection and write permissions…`;
   try {
     const result = await window.pywebview.api.test_network_destination(
@@ -4437,42 +5381,24 @@ async function retryNetworkDelivery() {
 
 let apiConfigTarget = null;
 
+// The provider APIs (Tidal, Qobuz…) moved into each extension's own
+// settings; the popup now only configures the animated artwork API.
 function openApiConfigPopup(target) {
   apiConfigTarget = target;
-  const title = target === 'qobuz'
-    ? 'Qobuz local API'
-    : target === 'tidal'
-      ? 'Custom Tidal API'
-      : 'Animated artwork API';
-  const description = target === 'qobuz'
-    ? 'Enter your local Qobuz stream API URL and verify reachability.'
-    : target === 'tidal'
-      ? 'Enter your self-hosted hifi-api instance URL and verify reachability.'
-      : 'Enter your Apple Music animated artwork API URL and verify reachability.';
-  const existingValue = target === 'qobuz'
-    ? $('config-qobuz-local-api').value.trim()
-    : target === 'tidal'
-      ? $('config-tidal-api').value.trim()
-      : $('config-animated-artwork-api-url').value.trim();
+  const title = 'Animated artwork API';
+  const description = 'Enter your Apple Music animated artwork API URL and verify reachability.';
+  const existingValue = $('config-animated-artwork-api-url').value.trim();
 
   const status = $('api-config-status');
   $('api-config-title').textContent = title;
   $('api-config-desc').textContent = description;
   $('api-config-value').value = existingValue || '';
   status.textContent = 'Enter a URL and press Check.';
-  status.style.color = '';
+  status.dataset.tone = '';
   const helpLink = $('api-config-help');
   if (helpLink) {
-    if (target === 'qobuz') {
-      helpLink.href = 'https://github.com/BartolomeoRusso9/qobuz-api';
-      helpLink.textContent = 'How to create your own instance';
-    } else if (target === 'tidal') {
-      helpLink.href = 'https://github.com/binimum/hifi-api';
-      helpLink.textContent = 'How to create your own instance';
-    } else {
-      helpLink.href = 'https://github.com/m8tec/apple-music-animated-artworks';
-      helpLink.textContent = 'How to create your own instance';
-    }
+    helpLink.href = 'https://github.com/m8tec/apple-music-animated-artworks';
+    helpLink.textContent = 'How to create your own instance';
   }
   $('api-config-modal').classList.remove('hidden');
   setTimeout(() => $('api-config-value').focus(), 0);
@@ -4497,42 +5423,38 @@ async function checkApiConfig() {
   const button = $('api-config-check-btn');
   if (!url) {
     status.textContent = 'Enter a URL first.';
-    status.style.color = 'var(--red)';
+    status.dataset.tone = 'error';
     return;
   }
   if (rawValue.trim() !== url) {
     status.textContent = 'Multiple URLs detected; only the first will be tested.';
-    status.style.color = 'var(--yellow)';
+    status.dataset.tone = 'warn';
     $('api-config-value').value = url;
   } else {
     status.textContent = 'Checking…';
-    status.style.color = '';
+    status.dataset.tone = '';
   }
   button.disabled = true;
   try {
     if (!window.pywebview?.api) {
       status.textContent = 'API check unavailable in this environment.';
-      status.style.color = 'var(--red)';
+      status.dataset.tone = 'error';
       return;
     }
     let result = null;
-    if (apiConfigTarget === 'qobuz') {
-      result = await window.pywebview.api.check_qobuz_api(url);
-    } else if (apiConfigTarget === 'tidal') {
-      result = await window.pywebview.api.check_tidal_api(url);
-    } else if (apiConfigTarget === 'animated') {
+    if (apiConfigTarget === 'animated') {
       result = await window.pywebview.api.check_animated_artwork_api(url);
     }
     if (result?.ok) {
       status.textContent = 'Reachable ✓';
-      status.style.color = 'var(--green)';
+      status.dataset.tone = 'ok';
     } else {
       status.textContent = `Check failed: ${result?.error || 'invalid response'}`;
-      status.style.color = 'var(--red)';
+      status.dataset.tone = 'error';
     }
   } catch (e) {
     status.textContent = `Check failed: ${e?.message || e}`;
-    status.style.color = 'var(--red)';
+    status.dataset.tone = 'error';
   } finally {
     button.disabled = false;
   }
@@ -4544,29 +5466,25 @@ function clearApiConfigValue() {
   const current = normalizeApiInput(input.value);
   if (!current) {
     status.textContent = 'No API configured to clear.';
-    status.style.color = 'var(--red)';
+    status.dataset.tone = 'error';
     return;
   }
   input.value = '';
   status.textContent = 'API cleared from the field. Save to remove it from settings.';
-  status.style.color = 'var(--green)';
+  status.dataset.tone = 'ok';
 }
 
 function saveApiConfig() {
   if (!apiConfigTarget) return;
   const rawValue = $('api-config-value').value;
   const value = normalizeApiInput(rawValue);
-  if (apiConfigTarget === 'qobuz') {
-    $('config-qobuz-local-api').value = value;
-  } else if (apiConfigTarget === 'tidal') {
-    $('config-tidal-api').value = value;
-  } else if (apiConfigTarget === 'animated') {
+  if (apiConfigTarget === 'animated') {
     $('config-animated-artwork-api-url').value = value;
   }
   if (rawValue.trim() !== value) {
     const status = $('api-config-status');
     status.textContent = 'Only the first URL was saved.';
-    status.style.color = 'var(--yellow)';
+    status.dataset.tone = 'warn';
   }
   updateAllApiConfigDisplays();
   closeApiConfigPopup();
@@ -4575,24 +5493,15 @@ function saveApiConfig() {
 }
 
 function updateApiConfigDisplay(target) {
-  const value = target === 'qobuz'
-    ? $('config-qobuz-local-api').value.trim()
-    : target === 'tidal'
-      ? $('config-tidal-api').value.trim()
-      : $('config-animated-artwork-api-url').value.trim();
-  const display = target === 'qobuz'
-    ? $('config-qobuz-local-api-display')
-    : target === 'tidal'
-      ? $('config-tidal-api-display')
-      : $('config-animated-artwork-api-display');
+  if (target !== 'animated') return;
+  const value = $('config-animated-artwork-api-url')?.value.trim() || '';
+  const display = $('config-animated-artwork-api-display');
   if (!display) return;
   display.textContent = value ? 'Configured' : 'Not set';
   display.classList.toggle('configured', !!value);
 }
 
 function updateAllApiConfigDisplays() {
-  updateApiConfigDisplay('qobuz');
-  updateApiConfigDisplay('tidal');
   updateApiConfigDisplay('animated');
 }
 
@@ -4630,8 +5539,10 @@ async function loadProfile() {
   if (!data) return;
   if (data.quality)                $('config-quality').value            = data.quality;
   if (data.filename_format)         $('config-filename').value           = data.filename_format;
-  $('config-qobuz-local-api').value = data.qobuz_local_api_url || '';
-  $('config-tidal-api').value       = data.tidal_custom_api || '';
+  if (data.extension_quality && typeof data.extension_quality === 'object') {
+    extensionQualityChoices = { ...data.extension_quality };
+    renderExtensionQualityRows();
+  }
   $('config-track-numbers').checked = !!data.use_track_numbers; onTNChange();
   $('config-lyrics').checked = data.lyrics !== false;
   if ($('config-apple-wbw')) $('config-apple-wbw').checked = data.apple_lyrics_word_by_word !== false;
@@ -4667,21 +5578,21 @@ function renderHealthResults(data) {
   const okProviders = Object.values(provMap).filter(rows => rows.some(r => r.ok)).length;
 
   updateStatusSummary(`${okProviders}/${totalProviders} providers OK`);
-  updateOverallStatus(okProviders, totalProviders);
-  
+  // Counts the extension cards too, whichever of the two checks ends last.
+  updateOverallStatusFromCards();
+
   const container = $('hc-results'); container.innerHTML = '';
   Object.entries(provMap).forEach(([prov, rows]) => {
     const anyOk = rows.some(r => r.ok);
     const okCount = rows.filter(r => r.ok).length;
     const totalCount = rows.length;
     const group  = document.createElement('div');
-    group.className = 'hc-prov-group s-section';
-    group.style.padding = '10px 12px';
+    group.className = 'hc-prov-group s-section u-p-10-12';
     group.innerHTML = `
       <div class="hc-prov-name">
         <span class="hc-dot ${anyOk ? 'ok' : 'err'}"></span>
         ${prov}
-        <span style="font-size:10px;font-weight:400;color:var(--muted)">${okCount}/${totalCount} endpoints OK</span>
+        <span class="u-fs-10 u-fw-400 u-c-muted">${okCount}/${totalCount} endpoints OK</span>
       </div>
     `;
     container.appendChild(group);
@@ -4693,14 +5604,12 @@ function renderHealthResults(data) {
     const okCount = extRows.filter(r => r.ok).length;
     const totalCount = extRows.length;
     const group = document.createElement('div');
-    group.className = 'hc-prov-group hc-ext-group s-section';
-    group.style.padding = '10px 12px';
-    group.style.marginTop = '10px';
+    group.className = 'hc-prov-group hc-ext-group s-section u-p-10-12 u-mt-10';
     group.innerHTML = `
       <div class="hc-prov-name">
         <span class="hc-dot ${anyOk ? 'ok' : 'err'}"></span>
         Extensions
-        <span style="font-size:10px;font-weight:400;color:var(--muted)">${okCount}/${totalCount} OK</span>
+        <span class="u-fs-10 u-fw-400 u-c-muted">${okCount}/${totalCount} OK</span>
       </div>
     `;
     container.appendChild(group);
@@ -4732,14 +5641,14 @@ async function loadRegistries() {
   const list = $('registry-list');
   if (!list) return;
   if (!window.pywebview?.api?.get_registries) {
-    list.innerHTML = '<div class="s-label" style="font-size:11.5px;">Registry management is unavailable in this build.</div>';
+    list.innerHTML = '<div class="s-label u-fs-11_5">Registry management is unavailable in this build.</div>';
     return;
   }
   try {
     const registries = await window.pywebview.api.get_registries();
     renderRegistries(registries);
   } catch (e) {
-    list.innerHTML = '<div class="s-label" style="font-size:11.5px;color:var(--red);">Unable to load registries.</div>';
+    list.innerHTML = '<div class="s-label u-fs-11_5 u-c-red">Unable to load registries.</div>';
   }
 }
 
@@ -4748,12 +5657,12 @@ function renderRegistries(registries) {
   if (!list) return;
 
   if (registries?.error) {
-    list.innerHTML = '<div class="s-label" style="font-size:11.5px;color:var(--red);">Failed to load registries: ' + regEscapeHtml(registries.message || 'unknown error') + '</div>';
+    list.innerHTML = '<div class="s-label u-fs-11_5 u-c-red">Failed to load registries: ' + regEscapeHtml(registries.message || 'unknown error') + '</div>';
     return;
   }
 
   if (!registries || !registries.length) {
-    list.innerHTML = '<div class="s-label" style="font-size:11.5px;">No registry links configured yet.</div>';
+    list.innerHTML = '<div class="s-label u-fs-11_5">No registry links configured yet.</div>';
     return;
   }
 
@@ -4823,14 +5732,14 @@ async function loadDirectories() {
   const list = $('directory-list');
   if (!list) return;
   if (!window.pywebview?.api?.get_registry_directories) {
-    list.innerHTML = '<div class="s-label" style="font-size:11.5px;">Directory management is unavailable in this build.</div>';
+    list.innerHTML = '<div class="s-label u-fs-11_5">Directory management is unavailable in this build.</div>';
     return;
   }
   try {
     const directories = await window.pywebview.api.get_registry_directories();
     renderDirectories(directories);
   } catch (e) {
-    list.innerHTML = '<div class="s-label" style="font-size:11.5px;color:var(--red);">Unable to load directories.</div>';
+    list.innerHTML = '<div class="s-label u-fs-11_5 u-c-red">Unable to load directories.</div>';
   }
 }
 
@@ -4839,11 +5748,11 @@ function renderDirectories(directories) {
   if (!list) return;
 
   if (directories?.error) {
-    list.innerHTML = '<div class="s-label" style="font-size:11.5px;color:var(--red);">Failed to load directories: ' + regEscapeHtml(directories.error) + '</div>';
+    list.innerHTML = '<div class="s-label u-fs-11_5 u-c-red">Failed to load directories: ' + regEscapeHtml(directories.error) + '</div>';
     return;
   }
   if (!directories || !directories.length) {
-    list.innerHTML = '<div class="s-label" style="font-size:11.5px;">No directory links configured yet.</div>';
+    list.innerHTML = '<div class="s-label u-fs-11_5">No directory links configured yet.</div>';
     return;
   }
 
@@ -4914,12 +5823,12 @@ async function runDiscovery() {
     return;
   }
   if (btn) { btn.disabled = true; btn.textContent = 'Discovering…'; }
-  results.innerHTML = '<div class="s-label" style="font-size:11.5px;">Probing registries…</div>';
+  results.innerHTML = '<div class="s-label u-fs-11_5">Probing registries…</div>';
   try {
     const byDirectory = await window.pywebview.api.discover_registries();
     renderDiscoveryResults(byDirectory);
   } catch (e) {
-    results.innerHTML = '<div class="s-label" style="font-size:11.5px;color:var(--red);">Discovery failed.</div>';
+    results.innerHTML = '<div class="s-label u-fs-11_5 u-c-red">Discovery failed.</div>';
   } finally {
     if (btn) { btn.disabled = false; btn.textContent = 'Discover Registries'; }
   }
@@ -4930,13 +5839,13 @@ function renderDiscoveryResults(byDirectory) {
   if (!results) return;
 
   if (byDirectory?.error) {
-    results.innerHTML = '<div class="s-label" style="font-size:11.5px;color:var(--red);">' + regEscapeHtml(byDirectory.error) + '</div>';
+    results.innerHTML = '<div class="s-label u-fs-11_5 u-c-red">' + regEscapeHtml(byDirectory.error) + '</div>';
     return;
   }
 
   const directoryUrls = Object.keys(byDirectory || {});
   if (!directoryUrls.length) {
-    results.innerHTML = '<div class="s-label" style="font-size:11.5px;">No directories configured, or none reachable.</div>';
+    results.innerHTML = '<div class="s-label u-fs-11_5">No directories configured, or none reachable.</div>';
     return;
   }
 
@@ -4957,7 +5866,7 @@ function renderDiscoveryResults(byDirectory) {
           </button>
         </div>`;
     }).join('');
-    return `<div class="s-label" style="font-size:11px;margin:8px 0 4px;">${regEscapeHtml(dirUrl)}</div>${rows}`;
+    return `<div class="s-label u-fs-11 u-m-8-0-4">${regEscapeHtml(dirUrl)}</div>${rows}`;
   }).join('');
 }
 
@@ -4985,14 +5894,14 @@ async function loadTrustedKeys() {
   const list = $('trust-key-list');
   if (!list) return;
   if (!window.pywebview?.api?.get_trusted_keys) {
-    list.innerHTML = '<div class="s-label" style="font-size:11.5px;">Trust management is unavailable in this build.</div>';
+    list.innerHTML = '<div class="s-label u-fs-11_5">Trust management is unavailable in this build.</div>';
     return;
   }
   try {
     const keys = await window.pywebview.api.get_trusted_keys();
     renderTrustedKeys(keys);
   } catch (e) {
-    list.innerHTML = '<div class="s-label" style="font-size:11.5px;color:var(--red);">Unable to load trusted keys.</div>';
+    list.innerHTML = '<div class="s-label u-fs-11_5 u-c-red">Unable to load trusted keys.</div>';
   }
 }
 
@@ -5001,11 +5910,11 @@ function renderTrustedKeys(keys) {
   if (!list) return;
 
   if (keys?.error) {
-    list.innerHTML = '<div class="s-label" style="font-size:11.5px;color:var(--red);">Failed to load trusted keys: ' + regEscapeHtml(keys.error) + '</div>';
+    list.innerHTML = '<div class="s-label u-fs-11_5 u-c-red">Failed to load trusted keys: ' + regEscapeHtml(keys.error) + '</div>';
     return;
   }
   if (!keys || !keys.length) {
-    list.innerHTML = '<div class="s-label" style="font-size:11.5px;">No trusted keys yet.</div>';
+    list.innerHTML = '<div class="s-label u-fs-11_5">No trusted keys yet.</div>';
     return;
   }
 
@@ -5127,15 +6036,15 @@ function renderDuplicateGroups(groups) {
   if (!wrap || !container) return;
 
   if (!groups.length) {
-    container.innerHTML = '<div class="s-label" style="font-size:11.5px;">No duplicates found.</div>';
+    container.innerHTML = '<div class="s-label u-fs-11_5">No duplicates found.</div>';
     wrap.classList.remove('hidden');
     toastMgr.success('No duplicates found.');
     return;
   }
 
   container.innerHTML = groups.map((group, i) => `
-    <div class="sort-item" style="flex-direction:column;align-items:stretch;gap:6px;cursor:default;">
-      <div class="s-label" style="font-size:11px;">Group ${i + 1} (${group.length} files)</div>
+    <div class="sort-item u-dir-column u-items-stretch u-gap-6 u-cursor-default">
+      <div class="s-label u-fs-11">Group ${i + 1} (${group.length} files)</div>
       ${group.map((path) => `<span class="reg-url" title="${regEscapeHtml(path)}">${regEscapeHtml(path)}</span>`).join('')}
     </div>`).join('');
   wrap.classList.remove('hidden');
@@ -5274,35 +6183,35 @@ function renderLibraryDedup(report) {
   });
 
   if (!libDedupGroups.length) {
-    container.innerHTML = '<div class="s-label" style="font-size:11.5px;">No duplicates found.</div>';
+    container.innerHTML = '<div class="s-label u-fs-11_5">No duplicates found.</div>';
     actions?.classList.add('hidden');
     toastMgr.success('No duplicates found.');
     return;
   }
 
   container.innerHTML = libDedupGroups.map((group, i) => `
-    <div class="sort-item" style="flex-direction:column;align-items:stretch;gap:6px;cursor:default;">
-      <div class="s-label" style="font-size:11px;">
+    <div class="sort-item u-dir-column u-items-stretch u-gap-6 u-cursor-default">
+      <div class="s-label u-fs-11">
         ${regEscapeHtml(group.label)} — ${group.files.length} copies, ${formatLibDedupSize(group.reclaimable)} reclaimable, matched by ${regEscapeHtml(group.matchedBy)}
       </div>
       ${group.files.map((file, j) => {
         const isKeeper = file.path === group.keepPath;
         return `
-        <div style="display:flex;align-items:center;gap:8px;">
+        <div class="u-items-center u-gap-8" style="display:flex;">
           <input type="radio" name="libdedup-keep-${i}" ${isKeeper ? 'checked' : ''}
                  onchange="setLibDedupKeeper(${i}, ${j})" title="Keep this copy">
           <input type="checkbox" ${group.selected.has(file.path) ? 'checked' : ''}
                  ${isKeeper ? 'disabled' : ''}
                  onchange="toggleLibDedupFile(${i}, ${j}, this.checked)"
                  title="${isKeeper ? 'The kept copy is never removed' : 'Remove this copy'}">
-          <span class="reg-url" style="flex:1;min-width:0;" title="${regEscapeHtml(file.path)}">${regEscapeHtml(file.path)}</span>
-          <span class="s-label" style="font-size:10.5px;white-space:nowrap;">${regEscapeHtml(file.quality || '')}</span>
+          <span class="reg-url u-flex-1 u-minw-0" title="${regEscapeHtml(file.path)}">${regEscapeHtml(file.path)}</span>
+          <span class="s-label u-fs-10_5 u-ws-nowrap">${regEscapeHtml(file.quality || '')}</span>
         </div>`;
       }).join('')}
     </div>`).join('');
 
   if (report.shown_groups !== undefined && report.shown_groups < report.groups) {
-    container.innerHTML += `<div class="s-label" style="font-size:11px;">Showing ${report.shown_groups} of ${report.groups} groups — resolve these, then scan again for the rest.</div>`;
+    container.innerHTML += `<div class="s-label u-fs-11">Showing ${report.shown_groups} of ${report.groups} groups — resolve these, then scan again for the rest.</div>`;
   }
   actions?.classList.remove('hidden');
   updateLibDedupCount();
@@ -5509,31 +6418,70 @@ async function doLogout() {
 }
 
 // --- EXPLORE LOGIC ---
+// Explore's feed comes from Spotify or from any installed extension with a
+// home feed (core/extension_home_feed.py) — Jellyfin's "Recently added" and
+// "Most played" from the user's own server among them. The choice is a
+// per-browser convenience, so localStorage is enough.
+const EXPLORE_SOURCE_KEY = 'mornye-explore-source';
+
+function savedExploreSource() {
+  try { return localStorage.getItem(EXPLORE_SOURCE_KEY) || 'spotify'; } catch (e) { return 'spotify'; }
+}
+
+function setExploreSource(value) {
+  try { localStorage.setItem(EXPLORE_SOURCE_KEY, value); } catch (e) { /* private mode */ }
+  loadExploreData();
+}
+
+/** Fills the source picker; returns the source to load (falls back to
+ *  Spotify when the saved one is no longer installed). */
+async function refreshExploreSources() {
+  const select = $('explore-source');
+  let wanted = savedExploreSource();
+  const api = window.pywebview?.api;
+  if (!select || typeof api?.get_home_feed_sources !== 'function') return 'spotify';
+  try {
+    const sources = (await api.get_home_feed_sources())?.sources || [];
+    if (sources.length) {
+      select.innerHTML = sources.map((s) =>
+        `<option value="${escHtml(s.id)}">${escHtml(s.label)}</option>`).join('');
+    }
+  } catch (e) { /* keep what is there */ }
+  if (![...select.options].some((o) => o.value === wanted)) wanted = 'spotify';
+  select.value = wanted;
+  return wanted;
+}
+
 async function loadExploreData() {
   const sectionsContainer = $('explore-sections');
   const greetingEl = $('explore-greeting');
   
   if (!sectionsContainer) return;
   
-  sectionsContainer.innerHTML = '<div style="text-align:center; padding: 40px; color: var(--muted);">Loading feed...</div>';
+  sectionsContainer.innerHTML = '<div class="u-ta-center u-p-40 u-c-muted">Loading feed...</div>';
+  const source = await refreshExploreSources();
   if (window.pywebview?.api?.get_spotify_home_feed) {
     try {
-      const homeData = await window.pywebview.api.get_spotify_home_feed();
+      const homeData = source === 'spotify' || !window.pywebview.api.get_extension_home_feed
+        ? await window.pywebview.api.get_spotify_home_feed()
+        : await window.pywebview.api.get_extension_home_feed(source);
       
       if (homeData && homeData.success) {
         if (greetingEl) greetingEl.textContent = homeData.greeting || 'Explore';
         renderHomeSections(homeData.sections);
       } else {
-        sectionsContainer.innerHTML = '<div style="color:var(--red);">Unable to load feed. Check your connection.</div>';
+        const error = homeData?.error || '';
+        if (error) logMessage('Failed to load explore feed: ' + error, 'error');
+        sectionsContainer.innerHTML = errorStateHTML(describeError(error, 'The Explore feed'), 'loadExploreData()');
       }
     } catch (e) {
       logMessage('Failed to load explore feed: ' + e, 'error');
-      sectionsContainer.innerHTML = '<div style="color:var(--red);">Network error.</div>';
+      sectionsContainer.innerHTML = errorStateHTML(describeError(String(e), 'The Explore feed'), 'loadExploreData()');
     }
   } else {
     // Demo Mode
     if (greetingEl) greetingEl.textContent = 'Explore (Demo)';
-    sectionsContainer.innerHTML = '<div style="color:var(--muted);">Python backend not connected. Unable to load recommendations.</div>';
+    sectionsContainer.innerHTML = '<div class="u-c-muted">Python backend not connected. Unable to load recommendations.</div>';
   }
 }
 
@@ -5579,7 +6527,9 @@ function renderHomeSections(sections) {
         // Insert the URI
         const input = $('urlInput');
         if (input) {
-          input.value = item.uri || `spotify:${item.type}:${item.id}`;
+          // open_url: a link the URL box can open, built by the backend for
+          // extension feeds (a Jellyfin item becomes <server>/web/#/details?id=…).
+          input.value = item.open_url || item.uri || `spotify:${item.type}:${item.id}`;
           // Scatena la ricerca
           onFetch(); 
         }
@@ -5600,7 +6550,13 @@ window.addEventListener('pywebviewready', async () => {
   // announcing it from this side too printed the same event twice, in two
   // different capitalisations.
   loadHistoryAndProfiles();
+  loadStaged();  // the sidebar's waiting-count badge
   checkAuthStatus();
+  // The real download folder (MORNYE_DOWNLOAD_DIR in a container, the
+  // account's own folder in multi-user mode), not the placeholder in the HTML.
+  window.pywebview.api.get_download_dir?.()
+    .then((res) => { if (res?.download_dir) window.updateFolderLabel(res.download_dir); })
+    .catch(() => {});
 
   await loadNetworkDestinations();
   await loadSettingsFromStorage();
@@ -5609,6 +6565,7 @@ window.addEventListener('pywebviewready', async () => {
   // saved settings yet never calls applySettings() at all, which is exactly
   // the fresh install that most needs to be told what it can download from.
   await refreshInstalledServices();
+  await refreshLyricsExtensions();
   initSettingsTracking();
   updateSearchMode();
   initPasteButton();
@@ -5860,6 +6817,7 @@ function onLocalDrop(e) {
 // ── Folder Browser for Local Auto-Tagger ──────────────────────────────────
 
 let currentFolderBrowserPath = null;
+let folderBrowserTarget = 'local';   // which page asked for a folder: 'local' | 'player'
 let currentFolderBrowserParent = null;
 
 // Wrapper for the "← Back" button: navigateFolderBrowser() needs the real
@@ -5872,7 +6830,8 @@ function goFolderBrowserBack() {
     }
 }
 
-async function openFolderBrowser() {
+async function openFolderBrowser(target) {
+    folderBrowserTarget = target === 'player' ? 'player' : 'local';
     const modal = $('folder-browser-modal');
     modal.classList.remove('hidden');
     modal.focus();
@@ -5887,14 +6846,19 @@ async function openFolderBrowser() {
     modal.dataset.escapeAttached = 'true';
 
     currentFolderBrowserParent = null;
-    const currentPath = $('local-path-input').value.trim() || null;
+    const currentPath = $(folderBrowserTarget === 'player' ? 'player-path-input' : 'local-path-input').value.trim() || null;
 
     if (window.pywebview?.api) {
         const api = window.pywebview.api;
         try {
-            const homePath = typeof api.get_home_dir === 'function' ? await api.get_home_dir() : '/';
-            await navigateFolderBrowser(homePath || currentPath || '/');
-            return;
+            // Start where the field already points; the home folder is the
+            // fallback. (Starting at '/' is refused in the web build, which
+            // only browses inside the approved folders.)
+            const homePath = typeof api.get_home_dir === 'function' ? await api.get_home_dir() : null;
+            if (currentPath || homePath) {
+                await navigateFolderBrowser(currentPath || homePath);
+                return;
+            }
         } catch (err) {
             console.warn('pywebview folder browse fallback failed:', err);
         }
@@ -5993,10 +6957,7 @@ async function navigateFolderBrowser(path) {
                         return;
                     }
 
-                    $('local-path-input').value = item.path;
-                    closeFolderBrowser();
-                    toastMgr.success(`Selected: ${item.path}`);
-                    startLocalScan();
+                    applyFolderBrowserChoice(item.path);
                 };
 
                 entriesDiv.appendChild(div);
@@ -6015,12 +6976,20 @@ async function navigateFolderBrowser(path) {
 }
 
 function setFolderPath() {
-    if (currentFolderBrowserPath) {
-        $('local-path-input').value = currentFolderBrowserPath;
-        closeFolderBrowser();
-        toastMgr.success(`Selected: ${currentFolderBrowserPath}`);
-        startLocalScan();
+    if (currentFolderBrowserPath) applyFolderBrowserChoice(currentFolderBrowserPath);
+}
+
+// The folder picker is shared: Fix Local Files and the Player both open it.
+function applyFolderBrowserChoice(path) {
+    closeFolderBrowser();
+    if (folderBrowserTarget === 'player') {
+        $('player-path-input').value = path;
+        scanPlayerLibrary();
+        return;
     }
+    $('local-path-input').value = path;
+    toastMgr.success(`Selected: ${path}`);
+    startLocalScan();
 }
 
 async function startLocalScan() {
@@ -6086,7 +7055,7 @@ function renderLocalTracks() {
     container.innerHTML = '';
     
     if (!localScanData.length) {
-        container.innerHTML = '<div style="padding:40px 20px;text-align:center;color:var(--muted);font-size:14px;">No supported audio files found in this folder (FLAC, MP3, M4A/AAC, OGG, Opus, WAV, AIFF, WMA, WavPack, APE and more).</div>';
+        container.innerHTML = '<div class="u-p-40-20 u-ta-center u-c-muted u-fs-14">No supported audio files found in this folder (FLAC, MP3, M4A/AAC, OGG, Opus, WAV, AIFF, WMA, WavPack, APE and more).</div>';
         return;
     }
     
@@ -6103,7 +7072,7 @@ function renderLocalTracks() {
         const oldTitle = item.old_title || item.guessed_title || fileName;
         const oldArtist = item.old_artist || item.guessed_artist || "Unknown Artist";
         
-        let newCol = `<div style="color:var(--muted); font-size:12.5px; font-style:italic;">No match found</div>`;
+        let newCol = `<div class="u-c-muted u-fs-12_5 u-fst-italic">No match found</div>`;
         let scoreCol = `<span class="local-badge err">No Match</span>`;
         let checkbox = `<input type="checkbox" class="local-cb" value="${i}" data-file-path="${escHtml(item.file_path)}" disabled>`;
 
@@ -6150,13 +7119,11 @@ function renderLocalTracks() {
             checkbox = `<input type="checkbox" class="local-cb" value="${i}" data-file-path="${escHtml(item.file_path)}" ${isSafe ? 'checked' : ''} onchange="updateLocalSelection()">`;
         } else if (item.error) {
             scoreCol = `<span class="local-badge err">Error</span>`;
-            newCol = `<div style="color:var(--red); font-size:11px;">${escHtml(item.error)}</div>`;
+            newCol = `<div class="u-c-red u-fs-11">${escHtml(item.error)}</div>`;
         }
 
         const row = document.createElement('div');
-        row.className = 'track-row local-row';
-        row.style.gridTemplateColumns = "24px 1fr 80px 1fr";
-        row.style.cursor = "default";
+        row.className = 'track-row local-row u-cols-24-1fr-80-1fr u-cursor-default';
         
         row.innerHTML = `
             <div class="tr-check">${checkbox}</div>
@@ -6165,15 +7132,1431 @@ function renderLocalTracks() {
                 <div class="local-info">
                     <div class="local-title" title="Current: ${escHtml(oldTitle)}">${escHtml(oldTitle)}</div>
                     <div class="local-artist">${escHtml(oldArtist)}</div>
-                    <div style="font-family:'JetBrains Mono', monospace; font-size:9.5px; color:var(--muted); overflow:hidden; text-overflow:ellipsis; white-space:nowrap; margin-top:3px;" title="${escHtml(item.file_path)}">${escHtml(fileName)}</div>
+                    <div class="u-ff-jetbrains-mono-monospace u-fs-9_5 u-c-muted u-o-hidden u-text-overflow-ellipsis u-ws-nowrap u-mt-3" title="${escHtml(item.file_path)}">${escHtml(fileName)}</div>
+                    <div class="local-actions">
+                      <button type="button" class="local-convert-btn" title="Play this file as it is stored" onclick="playLocal(${i})">Play</button>
+                      <button type="button" class="local-convert-btn" title="Edit the tags, cover and lyrics of this file" onclick="openTagEditor(${i})">Edit</button>
+                      <button type="button" class="local-convert-btn" title="Convert this file to another format" onclick="openConvertDialog([${i}])">Convert</button>
+                      <button type="button" class="local-convert-btn" title="Show technical details and a spectrogram" onclick="openAnalyze(${i})">Analyze</button>
+                    </div>
                 </div>
             </div>
-            <div style="text-align:center;">${scoreCol}</div>
+            <div class="u-ta-center">${scoreCol}</div>
             ${newCol}
         `;
         container.appendChild(row);
     });
 }
+
+// ── Convert files to another format ─────────────────────────────────────────
+let convertPaths = [];
+let convertFormats = null;
+
+async function openConvertDialog(indices) {
+  const idx = Array.isArray(indices)
+    ? indices
+    : Array.from(document.querySelectorAll('.local-cb:checked')).map(cb => parseInt(cb.value));
+  convertPaths = idx.map(i => localScanData[i]?.file_path).filter(Boolean);
+  if (!convertPaths.length) {
+    toastMgr.info('Tick at least one file to convert.');
+    return;
+  }
+  if (!convertFormats) {
+    try {
+      convertFormats = (await window.pywebview?.api?.get_convert_formats?.()) || [];
+    } catch (e) { convertFormats = []; }
+  }
+  if (!convertFormats.length) {
+    toastMgr.error('Could not load the list of formats.');
+    return;
+  }
+  const sel = $('convert-format');
+  if (!sel.options.length) {
+    sel.innerHTML = convertFormats.map(f =>
+      `<option value="${escHtml(f.value)}">${escHtml(f.label)} — ${escHtml(f.hint)}</option>`).join('');
+    $('convert-bitrate').innerHTML = [320, 256, 192, 160, 128, 96, 64]
+      .map(b => `<option value="${b}">${b} kbps</option>`).join('');
+  }
+  $('convert-desc').textContent = convertPaths.length === 1
+    ? convertPaths[0].split(/[\\/]/).pop()
+    : `${convertPaths.length} files`;
+  updateConvertOptions();
+  $('convert-modal').classList.remove('hidden');
+}
+
+function closeConvertDialog() {
+  $('convert-modal').classList.add('hidden');
+}
+
+function updateConvertOptions() {
+  const f = (convertFormats || []).find(x => x.value === $('convert-format').value);
+  const lossless = !!f?.lossless;
+  $('convert-lossy-opts').classList.toggle('hidden', lossless);
+  $('convert-lossless-opts').classList.toggle('hidden', !lossless);
+  $('convert-lossless-opts').style.display = lossless ? 'flex' : 'none';
+  $('convert-note').textContent = lossless
+    ? 'Lossless targets only work on lossless sources (FLAC, ALAC, WAV, AIFF…): converting an MP3 or AAC file would only make it bigger.'
+    : 'Tags, cover art and lyrics are carried over to the new file.';
+}
+
+async function startConvert() {
+  const btn = $('convert-start-btn');
+  const options = {
+    format: $('convert-format').value,
+    bitrate: $('convert-bitrate').value,
+    keep_original: $('convert-keep').checked,
+    max_bit_depth: parseInt($('convert-depth').value) || 0,
+    max_sample_rate: parseInt($('convert-rate').value) || 0,
+  };
+  btn.disabled = true;
+  btn.textContent = `Converting 0/${convertPaths.length}…`;
+  const res = await window.pywebview?.api?.convert_local_files?.(convertPaths, options);
+  if (!res || res.status !== 'started') {
+    btn.disabled = false;
+    btn.textContent = 'Convert';
+    toastMgr.error(res?.error || 'Could not start the conversion.');
+  }
+}
+
+window.app_local_convert_progress = function(payload) {
+  $('convert-start-btn').textContent = `Converting ${payload.done}/${payload.total}…`;
+  const last = payload.last || {};
+  if (!last.success) {
+    toastMgr.error(`${(last.file_path || '').split(/[\\/]/).pop()}: ${last.error}`);
+  }
+};
+
+window.app_local_convert_finished = function(payload) {
+  const btn = $('convert-start-btn');
+  btn.disabled = false;
+  btn.textContent = 'Convert';
+  closeConvertDialog();
+  const results = payload.results || [];
+  const ok = results.filter(r => r.success);
+  // Point each converted row at its new file so a follow-up "Apply tags"
+  // does not aim at a source that has just been removed.
+  ok.forEach(r => {
+    const item = localScanData.find(e => e.file_path === r.file_path);
+    if (item && r.output_path) item.file_path = r.output_path;
+  });
+  if (ok.length) renderLocalTracks(), updateLocalSelection();
+  if (ok.length) toastMgr.success(`Converted ${ok.length} of ${results.length} file(s).`);
+};
+
+window.app_local_convert_error = function(err) {
+  const btn = $('convert-start-btn');
+  btn.disabled = false;
+  btn.textContent = 'Convert';
+  toastMgr.error('Conversion failed: ' + err);
+};
+
+// ── Tag editor ──────────────────────────────────────────────────────────────
+const TAG_LABELS = {
+  TITLE: 'Title', ARTIST: 'Artist', ALBUM: 'Album', ALBUMARTIST: 'Album artist',
+  DATE: 'Date', GENRE: 'Genre', TRACKNUMBER: 'Track #', DISCNUMBER: 'Disc #',
+  COMPOSER: 'Composer', ISRC: 'ISRC', COPYRIGHT: 'Copyright',
+};
+let tagEditState = null;
+
+async function openTagEditor(index) {
+  const item = localScanData[index];
+  if (!item) return;
+  const res = await window.pywebview?.api?.read_file_tags?.(item.file_path);
+  if (!res || res.status !== 'ok') {
+    toastMgr.error(res?.error || 'Could not read the tags.');
+    return;
+  }
+  tagEditState = { path: item.file_path, index, cover: undefined, removeCover: false, original: res.tags, lyrics: res.lyrics };
+  $('tagedit-file').textContent = item.file_path.split(/[\\/]/).pop();
+  $('tagedit-fields').innerHTML = res.fields.map(f => `
+    <div style="${f === 'TITLE' || f === 'COPYRIGHT' ? 'grid-column:1/-1;' : ''}">
+      <label class="u-fs-12 u-c-muted" for="tagedit-${f}">${escHtml(TAG_LABELS[f] || f)}</label>
+      <input class="u-w-100pct u-mt-3" type="text" id="tagedit-${f}" data-tag="${f}" value="${escHtml(res.tags[f] || '')}">
+    </div>`).join('');
+  $('tagedit-lyrics').value = res.lyrics || '';
+  $('tagedit-translation-wrap').classList.add('hidden');
+  $('tagedit-translation').value = '';
+  await ensureTranslationLanguages();
+  const img = $('tagedit-cover');
+  img.src = res.cover || '';
+  img.style.visibility = res.cover ? 'visible' : 'hidden';
+  $('tagedit-modal').classList.remove('hidden');
+}
+
+function closeTagEditor() { $('tagedit-modal').classList.add('hidden'); tagEditState = null; }
+
+function pickTagEditorCover(input) {
+  const file = input.files && input.files[0];
+  if (!file || !tagEditState) return;
+  const reader = new FileReader();
+  reader.onload = () => {
+    tagEditState.cover = reader.result;
+    tagEditState.removeCover = false;
+    $('tagedit-cover').src = reader.result;
+    $('tagedit-cover').style.visibility = 'visible';
+  };
+  reader.readAsDataURL(file);
+  input.value = '';
+}
+
+function removeTagEditorCover() {
+  if (!tagEditState) return;
+  tagEditState.cover = undefined;
+  tagEditState.removeCover = true;
+  $('tagedit-cover').style.visibility = 'hidden';
+}
+
+async function saveTagEditor() {
+  if (!tagEditState) return;
+  const edits = {};
+  document.querySelectorAll('#tagedit-fields [data-tag]').forEach(el => {
+    const key = el.dataset.tag;
+    if (el.value.trim() !== (tagEditState.original[key] || '')) edits[key] = el.value;
+  });
+  const lyricsNow = $('tagedit-lyrics').value;
+  const lyrics = lyricsNow !== (tagEditState.lyrics || '') ? lyricsNow : null;
+  if (!Object.keys(edits).length && lyrics === null && !tagEditState.cover && !tagEditState.removeCover) {
+    closeTagEditor();
+    return;
+  }
+  const btn = $('tagedit-save-btn');
+  btn.disabled = true;
+  btn.textContent = 'Saving…';
+  const res = await window.pywebview?.api?.save_file_tags?.(
+    tagEditState.path, edits, lyrics, tagEditState.cover || '', tagEditState.removeCover);
+  btn.disabled = false;
+  btn.textContent = 'Save';
+  if (!res || res.status !== 'ok') {
+    toastMgr.error(res?.error || 'Could not save the tags.');
+    return;
+  }
+  const item = localScanData[tagEditState.index];
+  if (item) {
+    if ('TITLE' in edits) item.old_title = edits.TITLE;
+    if ('ARTIST' in edits) item.old_artist = edits.ARTIST;
+    if ('ALBUM' in edits) item.old_album = edits.ALBUM;
+    if (tagEditState.cover) item.old_cover_base64 = tagEditState.cover;
+    if (tagEditState.removeCover) item.old_cover_base64 = '';
+  }
+  toastMgr.success('Tags saved.');
+  closeTagEditor();
+  renderLocalTracks();
+  updateLocalSelection();
+}
+
+// ── Audio analysis ──────────────────────────────────────────────────────────
+async function openAnalyze(index) {
+  const item = localScanData[index];
+  if (!item) return;
+  $('analyze-file').textContent = item.file_path.split(/[\\/]/).pop();
+  $('analyze-info').innerHTML = '';
+  $('analyze-img').classList.add('hidden');
+  $('analyze-status').textContent = 'Drawing the spectrogram…';
+  $('analyze-status').classList.remove('hidden');
+  $('analyze-modal').classList.remove('hidden');
+  const res = await window.pywebview?.api?.analyze_audio_file?.(item.file_path);
+  if ($('analyze-modal').classList.contains('hidden')) return;
+  if (!res || res.status !== 'ok') {
+    $('analyze-status').textContent = res?.error || 'Analysis failed.';
+    return;
+  }
+  const i = res.info || {};
+  const mb = i.size_bytes ? (i.size_bytes / 1048576).toFixed(1) + ' MB' : '';
+  const dur = i.duration_s ? `${Math.floor(i.duration_s / 60)}:${String(Math.round(i.duration_s % 60)).padStart(2, '0')}` : '';
+  const facts = [
+    ['Format', i.format], ['Sample rate', i.sample_rate ? (i.sample_rate / 1000) + ' kHz' : ''],
+    ['Bit depth', i.bit_depth ? i.bit_depth + '-bit' : ''], ['Channels', i.channels],
+    ['Bitrate', i.bitrate ? Math.round(i.bitrate / 1000) + ' kbps' : ''], ['Duration', dur], ['Size', mb],
+  ].filter(f => f[1]);
+  $('analyze-info').innerHTML = facts.map(([k, v]) =>
+    `<span><span class="u-c-muted">${escHtml(k)}</span> ${escHtml(String(v))}</span>`).join('');
+  $('analyze-img').src = res.spectrogram;
+  $('analyze-img').classList.remove('hidden');
+  $('analyze-status').classList.add('hidden');
+}
+
+function closeAnalyze() { $('analyze-modal').classList.add('hidden'); }
+
+// ── Library reorganiser ─────────────────────────────────────────────────────
+let reorgPlan = null;
+let reorgRoot = '';
+
+async function openReorganizeDialog() {
+  reorgRoot = ($('local-path-input')?.value || '').trim();
+  if (!reorgRoot) { toastMgr.info('Scan a folder first.'); return; }
+  const defaults = await window.pywebview?.api?.get_reorganize_defaults?.();
+  if (!defaults) { toastMgr.error('Could not load the organizer.'); return; }
+  if (!$('reorg-template').value) $('reorg-template').value = defaults.template;
+  $('reorg-hint').textContent = 'Placeholders: ' + defaults.placeholders.map(p => '{' + p + '}').join(' ');
+  $('reorg-root').textContent = reorgRoot;
+  invalidateReorganizePlan();
+  $('reorg-modal').classList.remove('hidden');
+}
+
+function closeReorganize() { $('reorg-modal').classList.add('hidden'); }
+
+function invalidateReorganizePlan() {
+  reorgPlan = null;
+  $('reorg-apply-btn').disabled = true;
+  $('reorg-summary').textContent = '';
+  $('reorg-list').innerHTML = '';
+}
+
+async function previewReorganize() {
+  const btn = $('reorg-preview-btn');
+  btn.disabled = true;
+  const res = await window.pywebview?.api?.plan_library_reorganize?.(reorgRoot, $('reorg-template').value);
+  btn.disabled = false;
+  if (!res || res.status !== 'ok') {
+    $('reorg-summary').textContent = res?.error || 'Could not build the plan.';
+    return;
+  }
+  reorgPlan = res.moves;
+  const count = s => reorgPlan.filter(m => m.status === s).length;
+  $('reorg-summary').textContent =
+    `${count('move')} to move · ${count('same')} already in place · ${count('conflict')} skipped (destination exists)`;
+  const rel = p => p.startsWith(reorgRoot) ? p.slice(reorgRoot.length).replace(/^[\\/]/, '') : p;
+  $('reorg-list').innerHTML = reorgPlan.filter(m => m.status !== 'same').slice(0, 300).map(m =>
+    `<div${m.status === 'conflict' ? ' data-tone="error"' : ''}>${escHtml(rel(m.src))} → ${escHtml(rel(m.dest))}</div>`).join('');
+  $('reorg-apply-btn').disabled = count('move') === 0;
+}
+
+async function applyReorganize() {
+  if (!reorgPlan) return;
+  const btn = $('reorg-apply-btn');
+  btn.disabled = true;
+  btn.textContent = 'Moving…';
+  const res = await window.pywebview?.api?.apply_library_reorganize?.(reorgRoot, reorgPlan);
+  btn.textContent = 'Move files';
+  if (!res || res.status !== 'ok') {
+    toastMgr.error(res?.error || 'Could not move the files.');
+    return;
+  }
+  const ok = res.results.filter(r => r.success);
+  res.results.filter(r => !r.success).slice(0, 3).forEach(r => toastMgr.error(`${r.src.split(/[\\/]/).pop()}: ${r.error}`));
+  ok.forEach(r => {
+    const item = localScanData.find(e => e.file_path === r.src);
+    if (item) item.file_path = r.dest;
+  });
+  toastMgr.success(`Moved ${ok.length} file(s).`);
+  closeReorganize();
+  renderLocalTracks();
+  updateLocalSelection();
+}
+
+// ── Weekly releases (Following page) ────────────────────────────────────────
+let weeklyLoading = false;
+
+async function loadWeeklyReleases(refresh) {
+  const status = $('weekly-status');
+  const list = $('weekly-list');
+  if (!status || !list || weeklyLoading) return;
+  if (!window.pywebview?.api?.get_weekly_releases) {
+    status.textContent = 'Not available in this build.';
+    return;
+  }
+  weeklyLoading = true;
+  $('weekly-refresh-btn').disabled = true;
+  status.textContent = 'Checking the artists you follow…';
+  list.innerHTML = '';
+  try {
+    const res = await window.pywebview.api.get_weekly_releases(parseInt($('weekly-days').value) || 7, !!refresh);
+    if (!res || res.status !== 'ok') {
+      status.textContent = res?.error || 'Could not load the releases.';
+      return;
+    }
+    if (!res.followed) {
+      status.textContent = 'Follow an artist below to see their new releases here.';
+      return;
+    }
+    status.textContent = res.releases.length
+      ? `${res.releases.length} release(s) from ${res.followed} followed artist(s).`
+      : `Nothing new from the ${res.followed} artist(s) you follow in this period.`;
+    if (res.unavailable?.length) {
+      status.textContent += ` Could not check: ${res.unavailable.join(', ')}.`;
+    }
+    list.innerHTML = res.releases.map((r, i) => `
+      <div class="weekly-row">
+        <div class="weekly-day">${escHtml(r.day)}</div>
+        <div class="weekly-info">
+          <div class="weekly-title">${escHtml(r.title || '—')}</div>
+          <div class="weekly-artist">${escHtml(r.artist)} · ${escHtml(r.type)}</div>
+        </div>
+        <button type="button" class="act-btn secondary u-p-5-12 u-fs-12" data-weekly="${i}">Open</button>
+      </div>`).join('');
+    list.querySelectorAll('[data-weekly]').forEach(btn => btn.addEventListener('click', () => {
+      const rel = res.releases[parseInt(btn.dataset.weekly)];
+      if (rel) { switchView('home'); goToUrl(rel.url); }
+    }));
+  } catch (e) {
+    status.textContent = 'Could not load the releases.';
+  } finally {
+    weeklyLoading = false;
+    $('weekly-refresh-btn').disabled = false;
+  }
+}
+
+// ── Artist concerts ─────────────────────────────────────────────────────────
+let g_artistConcerts = [];
+
+function renderConcertsButton(artistName) {
+  document.getElementById('concerts-btn')?.remove();
+  if (!g_artistConcerts.length) return;
+  const actions = $('album-actions');
+  if (!actions) return;
+  const btn = document.createElement('button');
+  btn.id = 'concerts-btn';
+  btn.type = 'button';
+  btn.className = 'act-btn secondary';
+  btn.title = 'Upcoming concerts';
+  btn.innerHTML = `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="18" rx="2"/><line x1="16" y1="2" x2="16" y2="6"/><line x1="8" y1="2" x2="8" y2="6"/><line x1="3" y1="10" x2="21" y2="10"/></svg> Concerts (${g_artistConcerts.length})`;
+  btn.onclick = () => openConcerts($('album-title')?.textContent?.trim());
+  actions.appendChild(btn);
+}
+
+// The venue's own wall-clock date and time, not the viewer's.
+function concertWhen(c) {
+  const hasZone = c.has_time && c.time_zone && /(Z|[+-]\d{2}:?\d{2})$/.test(c.start_at);
+  const d = new Date(c.has_time ? c.start_at : c.start_at + 'T00:00:00Z');
+  try {
+    const opts = { weekday: 'short', day: 'numeric', month: 'short', year: 'numeric' };
+    if (c.has_time) { opts.hour = '2-digit'; opts.minute = '2-digit'; }
+    opts.timeZone = hasZone ? c.time_zone : (c.has_time ? undefined : 'UTC');
+    return new Intl.DateTimeFormat(undefined, opts).format(d);
+  } catch (e) {
+    return c.start_at;
+  }
+}
+
+function concertIcs(c, artist) {
+  const esc = t => String(t || '').replace(/[\\,;]/g, m => '\\' + m).replace(/\n/g, '\\n');
+  const fmt = dt => dt.toISOString().replace(/[-:]/g, '').replace(/\.\d{3}/, '');
+  const lines = ['BEGIN:VCALENDAR', 'VERSION:2.0', 'PRODID:-//Mornye//Concerts//EN', 'BEGIN:VEVENT',
+    `UID:${esc(c.id)}@mornye`, `DTSTAMP:${fmt(new Date())}`];
+  if (c.has_time) {
+    const start = new Date(c.start_at);
+    lines.push(`DTSTART:${fmt(start)}`, `DTEND:${fmt(new Date(start.getTime() + 3 * 3600e3))}`);
+  } else {
+    const day = c.start_at.replace(/-/g, '');
+    const next = new Date(c.start_at + 'T00:00:00Z'); next.setUTCDate(next.getUTCDate() + 1);
+    lines.push(`DTSTART;VALUE=DATE:${day}`, `DTEND;VALUE=DATE:${next.toISOString().slice(0, 10).replace(/-/g, '')}`);
+  }
+  lines.push(`SUMMARY:${esc(artist || 'Concert')}`, `LOCATION:${esc([c.venue, c.location].filter(Boolean).join(', '))}`);
+  if (c.url) lines.push(`URL:${c.url}`);
+  lines.push('END:VEVENT', 'END:VCALENDAR');
+  return lines.join('\r\n');
+}
+
+function downloadConcertIcs(index) {
+  const c = g_artistConcerts[index];
+  if (!c) return;
+  const blob = new Blob([concertIcs(c, $('album-title')?.textContent?.trim())], { type: 'text/calendar' });
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = 'concert.ics';
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+}
+
+function openConcerts(artistName) {
+  $('concerts-title').textContent = `Concerts${artistName ? ' — ' + artistName : ''}`;
+  $('concerts-list').innerHTML = g_artistConcerts.map((c, i) => `
+    <div class="weekly-row">
+      <div class="weekly-info">
+        <div class="weekly-title">${escHtml(concertWhen(c))}</div>
+        <div class="weekly-artist">${escHtml([c.venue, c.location].filter(Boolean).join(' · '))}</div>
+      </div>
+      <button type="button" class="act-btn secondary u-p-5-12 u-fs-12" onclick="downloadConcertIcs(${i})" title="Download a calendar event">Add to calendar</button>
+      ${c.url ? `<button type="button" class="act-btn secondary u-p-5-12 u-fs-12" onclick="openExternalUrl(${escHtml(JSON.stringify(c.url))})">Details</button>` : ''}
+    </div>`).join('');
+  $('concerts-modal').classList.remove('hidden');
+}
+
+function closeConcerts() { $('concerts-modal').classList.add('hidden'); }
+
+function openExternalUrl(url) {
+  const safe = httpUrlOrNull(url);
+  if (!safe) return;
+  if (window.pywebview?.api?.open_url) window.pywebview.api.open_url(safe);
+  else window.open(safe, '_blank', 'noopener');
+}
+
+// ── Lyrics translation ──────────────────────────────────────────────────────
+let aiConfig = null;
+
+async function ensureTranslationLanguages() {
+  const sel = $('tagedit-lang');
+  if (!sel || sel.options.length) return;
+  aiConfig = await window.pywebview?.api?.get_lyrics_ai_config?.();
+  if (!aiConfig) return;
+  sel.innerHTML = aiConfig.languages.map(l => `<option value="${escHtml(l.code)}">${escHtml(l.name)}</option>`).join('');
+  const prefer = (navigator.language || 'en').slice(0, 2);
+  if ([...sel.options].some(o => o.value === prefer)) sel.value = prefer;
+}
+
+async function translateTagEditorLyrics() {
+  const lyrics = $('tagedit-lyrics').value;
+  if (!lyrics.trim()) { toastMgr.info('There are no lyrics to translate.'); return; }
+  aiConfig = await window.pywebview?.api?.get_lyrics_ai_config?.();
+  if (!aiConfig?.configured) { toastMgr.info('Set up an AI provider first.'); openAiConfig(); return; }
+  const btn = $('tagedit-translate-btn');
+  btn.disabled = true;
+  btn.textContent = 'Translating…';
+  const res = await window.pywebview.api.translate_lyrics(lyrics, $('tagedit-lang').value);
+  btn.disabled = false;
+  btn.textContent = 'Translate';
+  if (!res || res.status !== 'ok') { toastMgr.error(res?.error || 'Translation failed.'); return; }
+  $('tagedit-translation').value = res.lyrics;
+  $('tagedit-translation-wrap').classList.remove('hidden');
+}
+
+async function saveTagEditorTranslation() {
+  if (!tagEditState) return;
+  const res = await window.pywebview.api.save_translated_lyrics(
+    tagEditState.path, $('tagedit-lang').value, $('tagedit-translation').value);
+  if (res?.status === 'ok') toastMgr.success('Saved ' + res.path.split(/[\\/]/).pop());
+  else toastMgr.error(res?.error || 'Could not save the translation.');
+}
+
+async function openAiConfig() {
+  aiConfig = await window.pywebview?.api?.get_lyrics_ai_config?.();
+  if (!aiConfig) return;
+  $('aiconf-provider').innerHTML = aiConfig.providers.map(p =>
+    `<option value="${escHtml(p.id)}">${escHtml(p.label)}</option>`).join('');
+  $('aiconf-provider').value = aiConfig.provider;
+  $('aiconf-model').value = aiConfig.model;
+  $('aiconf-url').value = aiConfig.base_url;
+  $('aiconf-key').value = '';
+  updateAiConfigFields();
+  $('aiconf-modal').classList.remove('hidden');
+}
+
+function closeAiConfig() { $('aiconf-modal').classList.add('hidden'); }
+
+function updateAiConfigFields() {
+  const p = aiConfig?.providers.find(x => x.id === $('aiconf-provider').value);
+  if (!p) return;
+  $('aiconf-model').placeholder = p.model || 'model name';
+  $('aiconf-url-wrap').classList.toggle('hidden', p.id !== 'custom');
+  $('aiconf-key-note').textContent = aiConfig.has_key
+    ? 'A key is stored. Leave this empty to keep it.'
+    : (p.key ? 'Required.' : 'Optional for a local server.');
+}
+
+async function saveAiConfig() {
+  const key = $('aiconf-key').value;
+  const res = await window.pywebview.api.save_lyrics_ai_config(
+    $('aiconf-provider').value, $('aiconf-model').value, $('aiconf-url').value,
+    key ? key : null);
+  if (res?.status === 'ok') {
+    toastMgr.success(res.configured ? 'AI provider saved.' : 'Saved — still missing a key or model.');
+    closeAiConfig();
+  } else {
+    toastMgr.error(res?.error || 'Could not save the settings.');
+  }
+}
+
+// ── Player ──────────────────────────────────────────────────────────────────
+// Plays the file as stored: no EQ, no normalisation, no Web Audio graph, so the
+// bytes reach the output untouched. Formats the window cannot decode are played
+// from a lossless FLAC copy made by the backend (see core/playback.py).
+let playerQueue = [];
+let playerIndex = -1;       // index into playerQueue of the track that is loaded
+let playerOrder = [];       // indices into playerQueue, in the order they play
+let playerPos = -1;         // where playerIndex sits in playerOrder
+let playerShuffle = false;
+let playerRepeat = 'off';   // 'off' | 'all' | 'one'
+let playerToken = 0;
+let playerSeeking = false;
+
+try {
+  const saved = JSON.parse(localStorage.getItem('mornye-player-modes') || '{}');
+  playerShuffle = !!saved.shuffle;
+  if (['off', 'all', 'one'].includes(saved.repeat)) playerRepeat = saved.repeat;
+} catch (e) { /* a per-browser convenience only */ }
+
+function fmtTime(sec) {
+  if (!Number.isFinite(sec) || sec < 0) return '0:00';
+  return `${Math.floor(sec / 60)}:${String(Math.floor(sec % 60)).padStart(2, '0')}`;
+}
+
+// The play order: the queue as it is, or — with shuffle — a random permutation
+// with the chosen track first, so shuffling never skips the one you picked.
+function playerBuildOrder(first) {
+  const idx = playerQueue.map((_, i) => i);
+  if (playerShuffle) {
+    for (let i = idx.length - 1; i > 0; i--) {
+      const j = Math.floor(Math.random() * (i + 1));
+      [idx[i], idx[j]] = [idx[j], idx[i]];
+    }
+    if (first != null && first >= 0) {
+      const at = idx.indexOf(first);
+      [idx[0], idx[at]] = [idx[at], idx[0]];
+    } else if (idx.length > 1 && idx[0] === playerIndex) {
+      [idx[0], idx[1]] = [idx[1], idx[0]];       // a new round must not open with the last track
+    }
+  }
+  playerOrder = idx;
+  playerPos = first != null && first >= 0 ? idx.indexOf(first) : 0;
+}
+
+function updatePlayerModes() {
+  document.querySelectorAll('#pl-shuffle, #np-shuffle').forEach(b => b.classList.toggle('on', playerShuffle));
+  document.querySelectorAll('#pl-repeat, #np-repeat').forEach(b => {
+    b.dataset.mode = playerRepeat;
+    b.classList.toggle('on', playerRepeat !== 'off');
+    b.title = { off: 'Repeat: off', all: 'Repeat all', one: 'Repeat this track' }[playerRepeat];
+  });
+  try { localStorage.setItem('mornye-player-modes', JSON.stringify({ shuffle: playerShuffle, repeat: playerRepeat })); } catch (e) {}
+}
+
+function playerToggleShuffle() {
+  playerShuffle = !playerShuffle;
+  if (playerQueue.length) playerBuildOrder(playerIndex >= 0 ? playerIndex : null);
+  updatePlayerModes();
+  if (!$('np-queue').classList.contains('hidden')) npRenderQueue();
+}
+
+function playerCycleRepeat() {
+  playerRepeat = { off: 'all', all: 'one', one: 'off' }[playerRepeat];
+  updatePlayerModes();
+}
+
+// `shuffle`: true/false sets the mode (the Play all / Shuffle buttons); leave
+// it undefined to keep whatever the player is set to (clicking a row).
+function startPlayback(items, index, shuffle, openView) {
+  if (!items.length) return;
+  playerQueue = items;
+  if (shuffle === true || shuffle === false) playerShuffle = shuffle;
+  updatePlayerModes();
+  const first = shuffle === true ? Math.floor(Math.random() * items.length) : index;
+  playerIndex = -1;
+  playerBuildOrder(first);
+  if (openView) openNowPlaying();
+  loadPlayerTrack(first);
+}
+
+function playLocal(index) {
+  const items = localScanData.map(e => ({
+    path: e.file_path,
+    title: e.old_title || e.guessed_title || e.file_path.split(/[\\/]/).pop(),
+    artist: e.old_artist || e.guessed_artist || '',
+  }));
+  startPlayback(items, index, undefined, true);
+}
+
+async function loadPlayerTrack(index) {
+  const item = playerQueue[index];
+  if (!item) return;
+  playerIndex = index;
+  if (playerOrder.length !== playerQueue.length) playerBuildOrder(index);
+  else playerPos = playerOrder.indexOf(index);
+  const token = ++playerToken;
+  const audio = $('player-audio');
+  $('player-bar').classList.remove('hidden');
+  document.body.classList.add('has-player');
+  $('pl-title').textContent = item.artist ? `${item.title} — ${item.artist}` : item.title;
+  $('pl-quality').textContent = 'Preparing…';
+  markPlayingRow();
+  audio.pause();
+  const res = await window.pywebview?.api?.prepare_playback?.(item.path, !window.__mornyeWeb);
+  if (token !== playerToken) return; // another track was chosen meanwhile
+  if (!res || res.status !== 'ok') {
+    $('pl-quality').textContent = 'Cannot play this file';
+    toastMgr.error(res?.error || 'Could not play the file.');
+    return;
+  }
+  audio.src = res.url || ('/api/media?path=' + encodeURIComponent(res.path));
+  $('pl-quality').textContent = res.quality;
+  fillNowPlaying(item, res);
+  try { await audio.play(); } catch (e) { /* autoplay blocked: the play button works */ }
+  if ('mediaSession' in navigator) {
+    navigator.mediaSession.metadata = new MediaMetadata({ title: item.title, artist: item.artist, album: item.album || '' });
+    navigator.mediaSession.setActionHandler('previoustrack', () => playerPrev());
+    navigator.mediaSession.setActionHandler('nexttrack', () => playerNext());
+  }
+}
+
+function playerToggle() {
+  const audio = $('player-audio');
+  if (!audio.src) return;
+  audio.paused ? audio.play() : audio.pause();
+}
+
+// `auto` is true only when a track ended by itself: then the end of the queue
+// stops the music, while the Next button at the end simply does nothing.
+function playerNext(auto) {
+  if (!playerOrder.length) return;
+  if (playerPos + 1 < playerOrder.length) return loadPlayerTrack(playerOrder[playerPos + 1]);
+  if (playerRepeat === 'all') {
+    if (playerShuffle) playerBuildOrder(null);
+    return loadPlayerTrack(playerOrder[0]);
+  }
+}
+function playerEnded() {
+  const audio = $('player-audio');
+  if (playerRepeat === 'one') { audio.currentTime = 0; audio.play(); return; }
+  playerNext(true);
+}
+function playerPrev() {
+  const audio = $('player-audio');
+  if (audio.currentTime > 3 || !playerOrder.length) { audio.currentTime = 0; return; }
+  if (playerPos > 0) return loadPlayerTrack(playerOrder[playerPos - 1]);
+  if (playerRepeat === 'all') return loadPlayerTrack(playerOrder[playerOrder.length - 1]);
+  audio.currentTime = 0;
+}
+function closePlayer() {
+  playerToken++;
+  const audio = $('player-audio');
+  audio.pause();
+  audio.removeAttribute('src');
+  audio.load();
+  $('player-bar').classList.add('hidden');
+  document.body.classList.remove('has-player');
+  playerIndex = -1;
+  markPlayingRow();
+}
+
+(function initPlayer() {
+  const audio = $('player-audio');
+  if (!audio) return;
+  const seek = $('pl-seek');
+  audio.addEventListener('timeupdate', () => {
+    $('pl-cur').textContent = fmtTime(audio.currentTime);
+    if (!playerSeeking && audio.duration) seek.value = Math.round(audio.currentTime / audio.duration * 1000);
+  });
+  audio.addEventListener('loadedmetadata', () => { $('pl-dur').textContent = fmtTime(audio.duration); });
+  audio.addEventListener('ended', playerEnded);
+  const icon = $('pl-play-icon');
+  const PLAY = '<path d="M8 5v14l11-7z"/>', PAUSE = '<path d="M6 5h4v14H6zM14 5h4v14h-4z"/>';
+  audio.addEventListener('play', () => { icon.innerHTML = PAUSE; });
+  audio.addEventListener('pause', () => { icon.innerHTML = PLAY; });
+  audio.addEventListener('error', () => {
+    if (audio.getAttribute('src')) $('pl-quality').textContent = 'This window cannot decode the file';
+  });
+  seek.addEventListener('input', () => { playerSeeking = true; });
+  seek.addEventListener('change', () => {
+    if (audio.duration) audio.currentTime = seek.value / 1000 * audio.duration;
+    playerSeeking = false;
+  });
+  $('pl-vol').addEventListener('input', e => { audio.volume = e.target.value / 100; $('np-vol').value = e.target.value; });
+  updatePlayerModes();
+  $('np-vol').addEventListener('input', e => { audio.volume = e.target.value / 100; $('pl-vol').value = e.target.value; });
+
+  // Full-screen view: same audio element, its own controls.
+  const npSeek = $('np-seek');
+  const npIcon = $('np-play-icon');
+  audio.addEventListener('timeupdate', () => {
+    $('np-cur').textContent = fmtTime(audio.currentTime);
+    $('np-rem').textContent = '-' + fmtTime((audio.duration || 0) - audio.currentTime);
+    if (!playerSeeking && audio.duration) npSeek.value = Math.round(audio.currentTime / audio.duration * 1000);
+    npSyncLyrics(audio.currentTime);
+  });
+  audio.addEventListener('play', () => { npIcon.innerHTML = PAUSE; npStartTick(); });
+  audio.addEventListener('pause', () => { npIcon.innerHTML = PLAY; });
+  npSeek.addEventListener('input', () => { playerSeeking = true; });
+  npSeek.addEventListener('change', () => {
+    if (audio.duration) audio.currentTime = npSeek.value / 1000 * audio.duration;
+    playerSeeking = false;
+  });
+  document.addEventListener('keydown', e => {
+    if (e.key === 'Escape' && !$('np-view').classList.contains('hidden')) closeNowPlaying();
+  });
+})();
+
+// ── Now playing: cover, synced lyrics, queue ────────────────────────────────
+let npLines = [];       // [{t: seconds|null, text}]
+let npSynced = false;
+let npWordSynced = false;
+let npActive = -1;
+
+function openNowPlaying() {
+  $('np-view').classList.remove('hidden');
+  npStartTick();
+  if (npLines.length) { npLayoutLyrics(); NP.focus = -2; NP.first = true; npUpdate($('player-audio').currentTime, true); }
+}
+function closeNowPlaying() { $('np-view').classList.add('hidden'); }
+
+function npShow(which) {
+  $('np-lyrics').classList.toggle('hidden', which !== 'lyrics');
+  $('np-queue').classList.toggle('hidden', which !== 'queue');
+  $('np-tab-lyrics').classList.toggle('active', which === 'lyrics');
+  $('np-tab-queue').classList.toggle('active', which === 'queue');
+  if (which === 'queue') npRenderQueue();
+}
+
+// Lyrics in any LRC flavour:
+//   [mm:ss.xx]text                      line-synced
+//   [mm:ss.xx]v1:<t>Word <t_end><t>Next  enhanced (word-by-word), "v1:/v2:" is
+//                                         the singer, as written by Apple/lrc.red
+//   [bg:(backing vocals)]               attached to the line before it
+//   [x-translation:N:...] [x-romaji:N:...]  optional extra line under line N
+// A tag between two words is both the end of the first and the start of the
+// second; when there are two (end, then start) the pair can differ by a gap.
+function parseLyrics(text) {
+  const WORD_SPLIT = /(<\d{1,3}:\d{1,2}(?:[.:]\d{1,3})?>)/;
+  const WORD_TS = /<(\d{1,3}):(\d{1,2})(?:[.:](\d{1,3}))?>/;
+  const LEAD_TS = /^((?:\[\d{1,3}:\d{1,2}(?:[.:]\d{1,3})?\]\s*)+)/;
+  const ONE_TS = /\[(\d{1,3}):(\d{1,2})(?:[.:](\d{1,3}))?\]/g;
+  const VOICE = /^((?:\s*<[^>]*>)*)\s*(v[1-9]\d*):[ \t]*/i;
+  const ID_TAG = /^\[(ti|ar|al|by|offset|length|re|ve|tool|au|la|encoder|instrumental):.*\]$/i;
+  const SUPP = /^\[x-(romaji-words|romaji|translation):(\d+):([^\]]*)\]$/i;
+  const BG = /^\[bg:(.*)\]$/i;
+  const sec = m => Number(m[1]) * 60 + Number(m[2]) + (m[3] ? Number('0.' + m[3]) : 0);
+  const stripWordTags = t => t.replace(/<\d{1,3}:\d{1,2}(?:[.:]\d{1,3})?>/g, '').replace(/\s+/g, ' ').trim();
+
+  const synced = [], plain = [];
+  let last = null;
+  const supplements = [];
+  for (const raw of String(text || '').replace(/\r/g, '').split('\n')) {
+    const line = raw.trim();
+    if (!line || ID_TAG.test(line)) continue;
+    let m = SUPP.exec(line);
+    if (m) { supplements.push({ idx: Number(m[2]), kind: m[1].toLowerCase(), text: m[3].trim() }); continue; }
+    m = BG.exec(line);
+    if (m) { if (last) last.bg = stripWordTags(m[1]); continue; }
+
+    const lead = LEAD_TS.exec(line);
+    if (!lead) { plain.push({ t: null, text: stripWordTags(line), words: null, voice: 1 }); continue; }
+    const stamps = [...lead[1].matchAll(ONE_TS)].map(sec);
+    let body = line.slice(lead[0].length);
+    let voice = 1;
+    const v = VOICE.exec(body);
+    if (v) {
+      voice = Number(v[2].slice(1)) || 1;
+      body = v[1].replace(/\s+/g, '') + body.slice(v[0].length);
+    }
+
+    // Words with their own times, if the line carries any.
+    let words = null;
+    if (WORD_TS.test(body)) {
+      words = [];
+      let run = [];
+      let prev = null;
+      for (const part of body.split(WORD_SPLIT)) {
+        const tag = WORD_TS.exec(part);
+        if (tag && part.startsWith('<')) { run.push(sec(tag)); continue; }
+        if (!part) continue;
+        if (!part.trim()) { if (prev) prev.text += part; continue; }
+        const start = run.length ? run[run.length - 1] : (prev ? (prev.e ?? prev.s) : stamps[0]);
+        if (prev && prev.e == null) prev.e = run.length ? run[0] : start;
+        prev = { s: start, e: null, text: words.length ? part : part.replace(/^\s+/, '') };
+        words.push(prev);
+        run = [];
+      }
+      if (prev && prev.e == null) {
+        if (run.length) prev.e = run[0];
+        // No closing stamp: a guess, which fillNowPlaying() refines once
+        // it knows when the next line starts.
+        else { prev.e = prev.s + 0.6; prev.open = true; }
+      }
+      if (!words.length) words = null;
+    }
+    const lineText = words ? words.map(w => w.text).join('').trim() : stripWordTags(body);
+    for (const t of stamps) {
+      const entry = { t, text: lineText, words, voice, bg: '', tr: '', rom: '' };
+      synced.push(entry);
+      last = entry;
+    }
+  }
+  if (synced.length) {
+    supplements.forEach(sup => {
+      const target = synced[sup.idx];
+      if (!target) return;
+      if (sup.kind === 'translation') target.tr = sup.text;
+      else if (sup.kind === 'romaji') target.rom = sup.text;
+    });
+    return { lines: synced.sort((a, b) => a.t - b.t), synced: true, wordSynced: synced.some(l => l.words) };
+  }
+  while (plain.length && !plain[0].text) plain.shift();
+  return { lines: plain, synced: false, wordSynced: false };
+}
+
+// A timed piece can hold several words: a provider that times phrases, or a
+// line with a single stamp (`[00:51.00]<00:51.00>I don't know how … stay`).
+// The lit copy of a piece is laid over it on one row and cannot wrap with
+// it, so a phrase longer than the row ran off the right edge ("…you to trea")
+// while the dim copy underneath wrapped and stayed grey. Each word becomes a
+// piece of its own, the phrase's time shared out by length, so the lit copy
+// wraps word by word with the text it covers.
+function npSplitTimedPhrases(words) {
+  const out = [];
+  for (const w of words) {
+    const tokens = w.text.match(/\S+\s*/g);
+    if (!tokens || tokens.length < 2) { out.push(w); continue; }
+    const lead = w.text.match(/^\s*/)[0];
+    const total = tokens.reduce((n, t) => n + t.trim().length, 0) || 1;
+    const span = Math.max(0, (w.e ?? w.s) - w.s);
+    let at = w.s;
+    tokens.forEach((t, k) => {
+      const share = span * t.trim().length / total;
+      const last = k === tokens.length - 1;
+      out.push({ s: at, e: last ? w.e : at + share, text: (k === 0 ? lead : '') + t });
+      at += share;
+    });
+  }
+  return out;
+}
+
+function npTechLabel(res) {
+  const i = res.info || {};
+  const parts = [(i.format || '').toUpperCase()];
+  if (i.bit_depth) parts.push(`${i.bit_depth}-bit`);
+  if (i.sample_rate) parts.push(`${i.sample_rate / 1000} kHz`);
+  if (!i.bit_depth && i.bitrate) parts.push(`${Math.round(i.bitrate / 1000)} kbps`);
+  let label = parts.filter(Boolean).join(' · ');
+  if (res.mode === 'flac-copy') label += ' · lossless copy';
+  return label;
+}
+
+function npApplyColors(src) {
+  const bg = $('np-bg');
+  if (!src) { bg.style.setProperty('--np-bg', 'linear-gradient(135deg, #5a3a3a, #2c1f1f)'); return; }
+  const img = new Image();
+  img.onload = () => {
+    try {
+      const c = document.createElement('canvas');
+      c.width = c.height = 8;
+      const ctx = c.getContext('2d');
+      ctx.drawImage(img, 0, 0, 8, 8);
+      const d = ctx.getImageData(0, 0, 8, 8).data;
+      let r = 0, g = 0, b = 0;
+      for (let k = 0; k < d.length; k += 4) { r += d[k]; g += d[k + 1]; b += d[k + 2]; }
+      const n = d.length / 4;
+      const tone = (f) => `rgb(${Math.round(r / n * f)}, ${Math.round(g / n * f)}, ${Math.round(b / n * f)})`;
+      bg.style.setProperty('--np-bg', `linear-gradient(135deg, ${tone(0.62)}, ${tone(0.32)})`);
+    } catch (e) { /* the default tint stays */ }
+  };
+  img.src = src;
+}
+
+function fillNowPlaying(item, res) {
+  $('np-title').textContent = res.title || item.title;
+  $('np-artist').textContent = [res.artist || item.artist, res.album].filter(Boolean).join(' · ');
+  $('np-explicit').classList.toggle('hidden', !res.explicit);
+  const cover = $('np-cover');
+  cover.parentElement.classList.toggle('empty', !res.cover);
+  cover.src = res.cover || '';
+  npApplyColors(res.cover);
+  $('np-tech').textContent = npTechLabel(res);
+  $('np-seek').value = 0;
+  $('np-cur').textContent = '0:00';
+  $('np-rem').textContent = '-0:00';
+  const parsed = parseLyrics(res.lyrics);
+  // Before the first line there is an intro: three dots stand in for it and
+  // fill up until the words start, like in the mobile app.
+  if (parsed.synced && parsed.lines.length && parsed.lines[0].t > 3) {
+    parsed.lines.unshift({ t: 0, text: '', words: null, voice: 1, bg: '', tr: '', rom: '' });
+  }
+  npLines = parsed.lines;
+  npSynced = parsed.synced;
+  npWordSynced = parsed.wordSynced;
+  npActive = -1;
+  NP.set = new Set(); NP.focus = -2; NP.first = true; NP.lastTime = 0;
+  npClearMotion();
+  const box = $('np-lyrics');
+  box.classList.toggle('plain', !npSynced);
+  box.scrollTop = 0;
+  if (!npLines.length) {
+    box.style.paddingBottom = '';
+    box.innerHTML = '<div class="np-empty">No lyrics for this track.<br><small>Save a .lrc next to the file, or add them with Edit.</small></div>';
+  } else {
+    // A line ends when its last word does, else when the next one starts.
+    npLines.forEach((l, i) => {
+      const next = npLines[i + 1];
+      if (l.words) {
+        // A last piece with no end of its own — one stamp for a whole line,
+        // say — lasts about a third of a second a word, never past the
+        // next line, before it is shared out word by word.
+        const last = l.words[l.words.length - 1];
+        if (last.open) {
+          const count = (last.text.match(/\S+/g) || []).length;
+          const until = next && next.t != null && next.t > last.s ? next.t : Infinity;
+          last.e = Math.min(until, last.s + Math.max(0.6, 0.32 * count));
+        }
+        l.words = npSplitTimedPhrases(l.words);
+      }
+      l.end = l.words ? l.words[l.words.length - 1].e : (next && next.t != null ? next.t : (l.t ?? 0) + 4);
+      if (l.words && next && next.t != null && l.end > next.t + 8) l.end = next.t;
+    });
+    box.innerHTML = npLines.map((l, i) => {
+      if (npSynced && !l.text) {
+        return `<div class="np-line gap" data-i="${i}"><span class="gd"></span><span class="gd"></span><span class="gd"></span></div>`;
+      }
+      const body = l.words
+        ? l.words.map(w => {
+            // Spaces stay outside the word: inside, they would be part of
+            // what the lit copy draws and of the box the line wraps around.
+            const lead = w.text.match(/^\s*/)[0];
+            const core = w.text.trim();
+            const tail = w.text.slice(lead.length + core.length);
+            return `${escHtml(lead)}<span class="w" data-s="${w.s}" data-e="${w.e}" data-t="${escHtml(core)}">${escHtml(core)}</span>${escHtml(tail)}`;
+          }).join('')
+        : escHtml(l.text);
+      const extra = (l.rom ? `<div class="np-sub">${escHtml(l.rom)}</div>` : '')
+        + (l.tr ? `<div class="np-sub">${escHtml(l.tr)}</div>` : '')
+        + (l.bg ? `<div class="np-sub bg">${escHtml(l.bg)}</div>` : '');
+      return `<div class="np-line${l.words ? ' wsync' : ''}${l.voice === 2 ? ' v2' : ''}" data-i="${i}">${body}${extra}</div>`;
+    }).join('');
+    box.querySelectorAll('.np-line').forEach(el => el.addEventListener('click', () => {
+      const l = npLines[parseInt(el.dataset.i)];
+      if (npSynced && l && l.t != null) { $('player-audio').currentTime = l.t; $('player-audio').play(); }
+    }));
+    npLayoutLyrics();
+  }
+  if (!$('np-queue').classList.contains('hidden')) npRenderQueue();
+  if (npSynced) npUpdate($('player-audio').currentTime, true);
+}
+
+// ── Lyrics engine ───────────────────────────────────────────────────────────
+// The view logic of the mobile app's lyrics screen, ported:
+//  * the sung line sits near the TOP of the pane (6% of the height, 16–48 px),
+//    not in the middle, so what comes next is what you see;
+//  * moving to a new line is a critically damped spring (550 ms, no overshoot);
+//    the rows after it follow a softer spring one after another (35 ms apart),
+//    so the list ripples instead of sliding as a block;
+//  * lines other than the sung one are defocused by distance (2.4 / 3.6 / 4.8);
+//  * a line stays in focus while the previous one is still being sung (duets);
+//  * words fill with a soft edge, rise a little, and a held word glows;
+//  * a blank stretch shows three dots that fill with the gap;
+//  * scrolling by hand pauses the follow for 4 s.
+const NP = { set: new Set(), focus: -2, first: true, lastTime: 0, userScrolling: false, userTimer: 0,
+  motion: new Map(), motionRaf: 0 };
+
+// The mobile app's defocus (2.4 / 3.6 / 4.8) scaled down: the same values
+// look much heavier at desktop size, so this keeps the depth without the smear.
+const NP_BLUR = 0.5;
+const NP_SCROLL_S = 0.55, NP_TOTAL_S = 0.8;
+const npCrit = s => 1 - (1 + 14 * s) * Math.exp(-14 * s);              // stiffness 196, ratio 1
+const npScrollCurve = u => npCrit(u * NP_SCROLL_S) / npCrit(NP_SCROLL_S);
+const npSoft = s => {                                                  // stiffness 121, ratio .85
+  if (s <= 0) return 0;
+  const w = 11, z = 0.85, wd = w * Math.sqrt(1 - z * z);
+  return 1 - Math.exp(-z * w * s) * (Math.cos(wd * s) + (z * w / wd) * Math.sin(wd * s));
+};
+const npEase = v => { const t = Math.min(1, Math.max(0, v)); return t * t * (3 - 2 * t); };
+
+function npInset() { return Math.min(48, Math.max(16, window.innerHeight * 0.06)); }
+
+function npLayoutLyrics() {
+  const box = $('np-lyrics');
+  const inset = npInset();
+  box.style.paddingTop = inset + 'px';
+  const last = box.lastElementChild;
+  // Enough room under the last line for it to reach the same focus position.
+  box.style.paddingBottom = Math.max(inset, box.clientHeight - (last ? last.offsetHeight : 0) - inset) + 'px';
+}
+window.addEventListener('resize', () => { if (!$('np-view').classList.contains('hidden')) npLayoutLyrics(); });
+
+function npClearMotion() {
+  cancelAnimationFrame(NP.motionRaf); NP.motionRaf = 0;
+  NP.motion.forEach((m, el) => { el.style.transform = ''; });
+  NP.motion.clear();
+}
+
+function npOffsetNow(m, now) {
+  const elapsed = (now - m.t0) / 1000;
+  if (m.kind === 'seek') {
+    const u = Math.min(1, elapsed / 0.22);
+    return (m.init + m.D) * Math.pow(1 - u, 3);                        // ease-out cubic
+  }
+  if (elapsed >= NP_TOTAL_S) return 0;
+  const s = npScrollCurve(Math.min(1, elapsed / NP_SCROLL_S));
+  const inherited = m.init * (1 - s);
+  let off = inherited + m.D * (1 - s);
+  if (m.k > 0) {
+    const d = Math.max(-96, Math.min(96, m.D));
+    const delay = Math.min(6, m.k) * 0.035;
+    const f = elapsed <= delay ? 0 : npSoft(elapsed - delay);
+    off = inherited + m.D * (1 - s) + d * (s - f);
+  }
+  return off;
+}
+
+function npMotionTick(now) {
+  NP.motionRaf = 0;
+  let live = false;
+  NP.motion.forEach((m, el) => {
+    const done = (now - m.t0) / 1000 >= (m.kind === 'seek' ? 0.22 : NP_TOTAL_S);
+    if (done) { el.style.transform = ''; NP.motion.delete(el); return; }
+    el.style.transform = `translateY(${npOffsetNow(m, now).toFixed(2)}px)`;
+    live = true;
+  });
+  if (live) NP.motionRaf = requestAnimationFrame(npMotionTick);
+}
+
+function npScrollToFocus(focus, mode) {
+  const box = $('np-lyrics');
+  const el = box.children[focus];
+  if (!el || !box.clientHeight) return;
+  const target = Math.max(0, Math.min(el.offsetTop - npInset(), box.scrollHeight - box.clientHeight));
+  const D = target - box.scrollTop;
+  if (mode === 'instant' || Math.abs(D) < 0.5) { box.scrollTop = target; npClearMotion(); return; }
+  const now = performance.now();
+  const rows = [...box.children].slice(Math.max(0, focus - 6), focus + 24);
+  rows.forEach((row, n) => {
+    const idx = Math.max(0, focus - 6) + n;
+    const prev = NP.motion.get(row);
+    row.style.transform = '';
+    NP.motion.set(row, { t0: now, D, k: idx - focus, init: prev ? npOffsetNow(prev, now) : 0, kind: mode });
+  });
+  box.scrollTop = target;
+  rows.forEach(row => {
+    const m = NP.motion.get(row);
+    row.style.transform = `translateY(${npOffsetNow(m, now).toFixed(2)}px)`;
+  });
+  if (!NP.motionRaf) NP.motionRaf = requestAnimationFrame(npMotionTick);
+}
+
+function npFocusFor(active, set, time) {
+  const start = npLines[active].t;
+  for (let i = active - 1; i >= 0; i--) {
+    const line = npLines[i];
+    if (line.t >= start) continue;
+    if (!line.text) return active;
+    return set.has(i) && line.end > time ? i : active;
+  }
+  return active;
+}
+
+// Lift and glow envelopes of a timed word, as in the mobile app.
+function npLift(elapsed, duration) {
+  const normal = npEase((elapsed + 180) / 720);
+  const held = Math.min(1, Math.max(0, (duration - 1000) / 1500));
+  if (held === 0) return normal;
+  const rise = npEase((elapsed - 400) / Math.min(1200, (duration - 400) * 0.6));
+  const settle = npEase((duration - elapsed) / 600);
+  return normal + 1.3 * held * rise * settle;
+}
+function npGlow(elapsed, duration) {
+  const strength = Math.min(1, Math.max(0, (duration - 900) / 1100));
+  if (strength === 0) return 0;
+  return strength * npEase((elapsed - 250) / Math.min(900, duration * 0.5)) * npEase((duration + 500 - elapsed) / 500);
+}
+
+function npUpdate(time, force) {
+  if (!npSynced || !npLines.length) return;
+  const box = $('np-lyrics');
+  const els = box.children;
+  if (els.length !== npLines.length) return;
+
+  let idx = -1;
+  for (let i = 0; i < npLines.length; i++) { if (npLines[i].t <= time) idx = i; else break; }
+  const set = new Set();
+  if (idx >= 0) {
+    set.add(idx);
+    for (let i = idx - 1; i >= 0 && i > idx - 4; i--) if (npLines[i].text && npLines[i].end > time) set.add(i);
+  }
+  const focus = idx < 0 ? -1 : npFocusFor(idx, set, time);
+  const sig = [...set].join(',');
+  if (force || focus !== NP.focus || sig !== NP.sig) {
+    const leaving = [...(NP.set || [])].filter(i => !set.has(i));
+    NP.set = set; NP.sig = sig;
+    for (let i = 0; i < els.length; i++) {
+      const active = set.has(i);
+      els[i].classList.toggle('active', active);
+      const dist = focus < 0 ? 9 : Math.abs(i - focus);
+      const blur = active || i === focus ? 0 : NP_BLUR * (focus < 0 ? 4.8 : dist === 1 ? 2.4 : dist === 2 ? 3.6 : 4.8);
+      els[i].style.setProperty('--b', blur.toFixed(2) + 'px');
+    }
+    leaving.forEach(i => els[i] && els[i].querySelectorAll('.w').forEach(w => {
+      w.style.removeProperty('--p'); w.style.removeProperty('--l'); w.style.removeProperty('--g');
+    }));
+    leaving.forEach(i => els[i] && els[i].querySelectorAll('.gd').forEach(d => { d.style.opacity = ''; d.style.transform = ''; }));
+    if (focus !== NP.focus && focus >= 0 && !NP.userScrolling) {
+      const jumped = Math.abs(time - NP.lastTime) > 0.75;
+      npScrollToFocus(focus, NP.first ? 'instant' : (jumped ? 'seek' : 'spring'));
+      NP.first = false;
+    }
+    NP.focus = focus;
+  }
+  NP.lastTime = time;
+
+  // Per-word fill, lift and glow, and the dots of a blank stretch.
+  set.forEach(i => {
+    const l = npLines[i], el = els[i];
+    if (!l.text) {
+      const span = Math.max(l.end - l.t, 0.001);
+      const p = Math.min(1, Math.max(0, (time - l.t) / span));
+      const breath = Math.sin(Math.PI * ((performance.now() % 3600) / 3600));
+      [...el.children].forEach((dot, n) => {
+        dot.style.opacity = (0.25 + 0.75 * Math.min(1, Math.max(0, p * 3 - n))).toFixed(3);
+        dot.style.transform = `scale(${(1 + 0.24 * breath * breath).toFixed(3)})`;
+      });
+      return;
+    }
+    if (!l.words) return;
+    el.querySelectorAll('.w').forEach(w => {
+      const s = Number(w.dataset.s), e = Number(w.dataset.e);
+      const dur = Math.max((e - s) * 1000, 1), elapsed = (time - s) * 1000;
+      const p = time <= s ? 0 : (time >= e ? 1 : (time - s) / Math.max(e - s, 0.05));
+      const lift = npLift(elapsed, dur), glow = npGlow(elapsed, dur);
+      w.style.setProperty('--p', p.toFixed(3));
+      w.style.setProperty('--l', (lift * 1.7).toFixed(2));
+      w.style.setProperty('--g', glow.toFixed(2));
+    });
+  });
+}
+
+(function initLyricScrollGuard() {
+  const box = $('np-lyrics');
+  if (!box) return;
+  const hold = () => {
+    NP.userScrolling = true;
+    npClearMotion();
+    clearTimeout(NP.userTimer);
+    NP.userTimer = setTimeout(() => {
+      NP.userScrolling = false;
+      NP.focus = -2;                       // follow again, with the spring
+      npUpdate($('player-audio').currentTime, true);
+    }, 4000);
+  };
+  box.addEventListener('wheel', hold, { passive: true });
+  box.addEventListener('touchmove', hold, { passive: true });
+})();
+
+// Once per frame while playing.
+let npRaf = 0;
+function npTick() {
+  npRaf = 0;
+  const audio = $('player-audio');
+  if (!audio || audio.paused || $('np-view').classList.contains('hidden')) return;
+  npUpdate(audio.currentTime);
+  npRaf = requestAnimationFrame(npTick);
+}
+function npStartTick() { if (!npRaf) npRaf = requestAnimationFrame(npTick); }
+function npSyncLyrics(time) { npUpdate(time); }
+
+function npRenderQueue() {
+  const rows = [];
+  for (let n = Math.max(0, playerPos); n < Math.min(playerOrder.length, Math.max(0, playerPos) + 200); n++) {
+    const i = playerOrder[n], q = playerQueue[i];
+    if (!q) continue;
+    rows.push(`<div class="np-queue-row${n === playerPos ? ' active' : ''}" onclick="loadPlayerTrack(${i})">
+       <span class="t">${escHtml(q.title)}</span><span class="a">${escHtml(q.artist || '')}</span></div>`);
+  }
+  $('np-queue').innerHTML = rows.join('');
+}
+
+// ── Player: browse and play a folder ────────────────────────────────────────
+const lib = { items: [], view: [], scan: null, lastScan: 0, shown: 0, loading: false, started: false, raf: 0, thumbBusy: 0 };
+const LIB_PAGE = 150;
+const LIB_FOLDERS_KEY = 'mornye-player-folders';
+
+function libRecent() {
+  try { return JSON.parse(localStorage.getItem(LIB_FOLDERS_KEY) || '[]').filter(x => typeof x === 'string'); }
+  catch (e) { return []; }
+}
+function libRemember(folder) {
+  const list = [folder, ...libRecent().filter(f => f !== folder)].slice(0, 6);
+  try { localStorage.setItem(LIB_FOLDERS_KEY, JSON.stringify(list)); } catch (e) {}
+  renderRecentFolders();
+}
+function renderRecentFolders() {
+  const box = $('player-recent');
+  const list = libRecent();
+  box.classList.toggle('hidden', list.length === 0);
+  box.innerHTML = list.length ? '<span class="share-chips-label">Recent:</span>' + list.map(f =>
+    `<button type="button" class="share-chip" data-path="${escHtml(f)}" title="${escHtml(f)}">${escHtml(f.split(/[\\/]/).filter(Boolean).pop() || f)}</button>`).join('') : '';
+  box.querySelectorAll('.share-chip').forEach(b => b.addEventListener('click', () => {
+    $('player-path-input').value = b.dataset.path;
+    scanPlayerLibrary();
+  }));
+}
+
+async function initPlayerView() {
+  if (lib.started) { markPlayingRow(); return; }
+  lib.started = true;
+  renderRecentFolders();
+  const input = $('player-path-input');
+  let folder = libRecent()[0];
+  if (!folder) {
+    try { folder = (await window.pywebview?.api?.get_library_default_folder?.())?.path; } catch (e) {}
+  }
+  if (folder) { input.value = folder; scanPlayerLibrary(); }
+}
+
+function openPlayerFolderBrowser() { openFolderBrowser('player'); }
+
+async function scanPlayerLibrary() {
+  const path = $('player-path-input').value.trim();
+  if (!path) { toastMgr.error('Enter or pick a folder first.'); return; }
+  lib.items = []; lib.view = []; lib.shown = 0; lib.scan = null; lib.loading = true;
+  $('player-list').innerHTML = '';
+  $('player-toolbar').classList.add('hidden');
+  $('player-status').textContent = 'Scanning…';
+  $('player-scan-btn').disabled = true;
+  const res = await window.pywebview?.api?.scan_music_library?.(path);
+  if (!res || res.status !== 'started') {
+    lib.loading = false;
+    $('player-scan-btn').disabled = false;
+    $('player-status').textContent = res?.error || 'Could not open that folder.';
+    return;
+  }
+  lib.lastScan = Math.max(lib.lastScan, res.scan);
+  if (lib.scan === null) lib.scan = res.scan;
+}
+
+function libAccept(p) {
+  if (lib.scan === null) { if (p.scan <= lib.lastScan) return false; lib.scan = p.scan; }
+  return p.scan === lib.scan;
+}
+
+window.app_library_scan_chunk = function(p) {
+  if (!libAccept(p)) return;
+  lib.items.push(...p.items);
+  $('player-status').textContent = `Scanning… ${p.done} / ${p.total}`;
+  if (!lib.raf) lib.raf = requestAnimationFrame(() => { lib.raf = 0; filterPlayerLibrary(true); });
+};
+
+window.app_library_scan_finished = function(p) {
+  if (!libAccept(p)) return;
+  lib.loading = false;
+  $('player-scan-btn').disabled = false;
+  filterPlayerLibrary(true);
+  if (!lib.items.length) $('player-status').textContent = 'No audio files found in this folder.';
+  else { $('player-status').textContent = ''; libRemember(p.folder); }
+};
+
+window.app_library_scan_error = function(p) {
+  if (p && p.scan != null && !libAccept(p)) return;
+  lib.loading = false;
+  $('player-scan-btn').disabled = false;
+  $('player-status').textContent = 'Scan failed: ' + (p?.error || 'unknown error');
+};
+
+function libSortKey(key) {
+  const text = v => (v || '').toString().toLowerCase();
+  switch (key) {
+    case 'title': return (a, b) => text(a.title).localeCompare(text(b.title));
+    case 'artist': return (a, b) => text(a.artist).localeCompare(text(b.artist)) || text(a.album).localeCompare(text(b.album)) || a.disc - b.disc || a.track - b.track;
+    case 'album': return (a, b) => text(a.album).localeCompare(text(b.album)) || a.disc - b.disc || a.track - b.track;
+    case 'duration': return (a, b) => b.duration_s - a.duration_s;
+    default: return null;
+  }
+}
+
+function clearPlayerSearch() {
+  $('player-search').value = '';
+  filterPlayerLibrary();
+  $('player-search').focus();
+}
+
+function filterPlayerLibrary(keepScroll) {
+  const q = ($('player-search').value || '').trim().toLowerCase();
+  $('player-search-clear').classList.toggle('hidden', !q);
+  let view = q
+    ? lib.items.filter(t => `${t.title} ${t.artist} ${t.album}`.toLowerCase().includes(q))
+    : lib.items.slice();
+  const cmp = libSortKey($('player-sort').value);
+  if (cmp) view.sort(cmp);
+  lib.view = view;
+  lib.shown = Math.min(view.length, Math.max(LIB_PAGE, keepScroll === true ? lib.shown : 0));
+  renderPlayerRows();
+  const total = view.reduce((s, t) => s + (t.duration_s || 0), 0);
+  const hours = Math.floor(total / 3600), mins = Math.round((total % 3600) / 60);
+  $('player-toolbar').classList.toggle('hidden', lib.items.length === 0);
+  $('player-count').textContent = `${view.length.toLocaleString()} track${view.length === 1 ? '' : 's'}`
+    + (total ? ` · ${hours ? hours + ' h ' : ''}${mins} min` : '');
+}
+
+function libRowHtml(t, i) {
+  const art = [t.artist, t.album].filter(Boolean).join(' — ');
+  return `<div class="pl-row" role="listitem" data-i="${i}" data-p="${escHtml(t.path)}">
+    <div class="pl-num"><span class="n">${i + 1}</span><span class="eq" aria-hidden="true"><i></i><i></i><i></i></span></div>
+    <div class="pl-thumb"><img alt="" draggable="false"></div>
+    <div class="pl-main"><div class="pl-t">${escHtml(t.title)}</div><div class="pl-a">${escHtml(art)}</div></div>
+    <div class="pl-dur">${t.duration_s ? fmtTime(t.duration_s) : ''}</div>
+    <div class="pl-fmt">${escHtml(t.format)}</div>
+  </div>`;
+}
+
+function renderPlayerRows() {
+  const list = $('player-list');
+  list.innerHTML = lib.view.slice(0, lib.shown).map(libRowHtml).join('')
+    + (lib.shown < lib.view.length ? '<div id="player-sentinel" class="pl-more">Loading more…</div>' : '');
+  libObserve(list);
+  markPlayingRow();
+}
+
+function libAppendRows() {
+  const list = $('player-list');
+  const from = list.querySelectorAll('.pl-row').length;
+  const to = Math.min(lib.view.length, from + LIB_PAGE);
+  list.querySelector('#player-sentinel')?.remove();
+  list.insertAdjacentHTML('beforeend', lib.view.slice(from, to).map((t, k) => libRowHtml(t, from + k)).join('')
+    + (to < lib.view.length ? '<div id="player-sentinel" class="pl-more">Loading more…</div>' : ''));
+  lib.shown = to;
+  libObserve(list);
+  markPlayingRow();
+}
+
+// Thumbnails and "load more" are driven by what scrolls into view.
+const libIO = typeof IntersectionObserver === 'function' ? new IntersectionObserver(entries => {
+  entries.forEach(en => {
+    if (!en.isIntersecting) return;
+    const el = en.target;
+    if (el.id === 'player-sentinel') { libIO.unobserve(el); libAppendRows(); return; }
+    libIO.unobserve(el);
+    libLoadThumb(el);
+  });
+}, { rootMargin: '300px' }) : null;
+
+function libObserve(list) {
+  if (!libIO) return;
+  list.querySelectorAll('.pl-row:not([data-th])').forEach(r => libIO.observe(r));
+  const s = list.querySelector('#player-sentinel');
+  if (s) libIO.observe(s);
+}
+
+const libThumbQueue = [];
+function libLoadThumb(row) {
+  row.dataset.th = '1';
+  libThumbQueue.push(row);
+  libPumpThumbs();
+}
+async function libPumpThumbs() {
+  while (lib.thumbBusy < 3 && libThumbQueue.length) {
+    const row = libThumbQueue.shift();
+    if (!row.isConnected) continue;
+    lib.thumbBusy++;
+    (async () => {
+      try {
+        const url = await window.pywebview?.api?.get_track_thumb?.(row.dataset.p);
+        const img = row.querySelector('img');
+        if (url && img && row.isConnected) { img.src = url; row.classList.add('has-cover'); }
+      } catch (e) { /* a missing cover is fine */ }
+      lib.thumbBusy--;
+      libPumpThumbs();
+    })();
+  }
+}
+
+function playFromLibrary(index, shuffle) {
+  const items = lib.view.map(t => ({ path: t.path, title: t.title, artist: t.artist, album: t.album }));
+  startPlayback(items, index, shuffle, false);
+}
+
+function markPlayingRow() {
+  const list = $('player-list');
+  if (!list) return;
+  list.querySelectorAll('.pl-row.playing').forEach(r => r.classList.remove('playing'));
+  const cur = playerQueue[playerIndex];
+  if (!cur) return;
+  list.querySelectorAll('.pl-row').forEach(r => { if (r.dataset.p === cur.path) r.classList.add('playing'); });
+}
+
+(function initPlayerList() {
+  const list = $('player-list');
+  if (!list) return;
+  list.addEventListener('click', e => {
+    const row = e.target.closest('.pl-row');
+    if (row) playFromLibrary(Number(row.dataset.i));
+  });
+  const audio = $('player-audio');
+  audio.addEventListener('play', () => $('player-list').classList.remove('paused'));
+  audio.addEventListener('pause', () => $('player-list').classList.add('paused'));
+})();
 
 function toggleAllLocal(cb) {
     document.querySelectorAll('.local-cb:not([disabled])').forEach(c => c.checked = cb.checked);
@@ -6192,6 +8575,8 @@ function updateLocalSelection() {
     
     $('local-selected-count').textContent = `${checked} file(s) selected`;
     $('btn-apply-local').disabled = checked === 0;
+    const convertBtn = $('btn-convert-local');
+    if (convertBtn) convertBtn.disabled = checked === 0;
 }
 
 function applyLocalTags() {
@@ -6330,13 +8715,13 @@ async function loadSubscriptions() {
     intervalSelect.innerHTML = subIntervalOptions(0);
   }
   if (!window.pywebview?.api?.get_subscriptions) {
-    list.innerHTML = '<div class="s-label" style="font-size:11.5px;">Following is unavailable in this build.</div>';
+    list.innerHTML = '<div class="s-label u-fs-11_5">Following is unavailable in this build.</div>';
     return;
   }
   try {
     renderSubscriptions(await window.pywebview.api.get_subscriptions());
   } catch (e) {
-    list.innerHTML = '<div class="s-label" style="font-size:11.5px;color:var(--red);">Unable to load subscriptions.</div>';
+    list.innerHTML = '<div class="s-label u-fs-11_5 u-c-red">Unable to load subscriptions.</div>';
   }
 }
 
@@ -6345,7 +8730,7 @@ function renderSubscriptions(subs) {
   if (!list) return;
 
   if (subs?.error) {
-    list.innerHTML = '<div class="s-label" style="font-size:11.5px;color:var(--red);">Failed to load: ' + regEscapeHtml(subs.error) + '</div>';
+    list.innerHTML = '<div class="s-label u-fs-11_5 u-c-red">Failed to load: ' + regEscapeHtml(subs.error) + '</div>';
     return;
   }
   if (!subs || !subs.length) {
@@ -6361,7 +8746,7 @@ function renderSubscriptions(subs) {
     const name = regEscapeHtml(s.name || s.url);
     const isPlaylist = s.kind === 'playlist';
     const err = s.last_error
-      ? `<div class="s-label" style="font-size:11px;color:var(--red);">Last check failed: ${regEscapeHtml(s.last_error)}</div>`
+      ? `<div class="s-label u-fs-11 u-c-red">Last check failed: ${regEscapeHtml(s.last_error)}</div>`
       : '';
     const what = isPlaylist
       ? `Playlist · ${s.seen_count} track(s) seen`
@@ -6374,12 +8759,12 @@ function renderSubscriptions(subs) {
       <div class="sort-item reg-item${s.enabled ? '' : ' reg-item-disabled'}">
         <div class="reg-item-main">
           <span class="reg-url" title="${regEscapeHtml(s.url)}">${name}</span>
-          <div class="s-label" style="font-size:11px;">
+          <div class="s-label u-fs-11">
             ${what} · checked ${regEscapeHtml(subFormatDate(s.last_checked_at))}${next}
           </div>
           ${err}
         </div>
-        <select style="max-width:140px;padding:5px 8px;font-size:var(--fs-75);flex-shrink:0;"
+        <select class="u-maxw-140 u-p-5-8 u-fs-fs-75 u-shrink-0"
                 title="Check this ${target} automatically and download what is new"
                 onchange="setSubscriptionInterval('${regEscapeHtml(s.id)}', this.value)">
           ${subIntervalOptions(s.interval_minutes)}
@@ -6543,7 +8928,7 @@ async function resetSubscription(id) {
 async function checkSubscriptions(download) {
   const results = $('subscription-results');
   if (results) {
-    results.innerHTML = '<div class="s-label" style="font-size:11.5px;">Checking…</div>';
+    results.innerHTML = '<div class="s-label u-fs-11_5">Checking…</div>';
     $('subscription-results-section').style.display = '';
   }
   try {
@@ -6565,13 +8950,13 @@ function subscriptionsChecked(payload) {
   section.style.display = '';
 
   if (payload?.error) {
-    results.innerHTML = '<div class="s-label" style="font-size:11.5px;color:var(--red);">' + regEscapeHtml(payload.error) + '</div>';
+    results.innerHTML = '<div class="s-label u-fs-11_5 u-c-red">' + regEscapeHtml(payload.error) + '</div>';
     return;
   }
 
   const rows = payload?.results || [];
   if (!rows.length) {
-    results.innerHTML = '<div class="s-label" style="font-size:11.5px;">Nothing is being followed yet.</div>';
+    results.innerHTML = '<div class="s-label u-fs-11_5">Nothing is being followed yet.</div>';
     return;
   }
 
@@ -6582,23 +8967,23 @@ function subscriptionsChecked(payload) {
     if (r.error) {
       return `<div class="sort-item reg-item"><div class="reg-item-main">
         <span class="reg-url">${artist}</span>
-        <div class="s-label" style="font-size:11px;color:var(--red);">${regEscapeHtml(r.error)}</div>
+        <div class="s-label u-fs-11 u-c-red">${regEscapeHtml(r.error)}</div>
       </div></div>`;
     }
     if (r.watermarked) {
       return `<div class="sort-item reg-item"><div class="reg-item-main">
         <span class="reg-url">${artist}</span>
-        <div class="s-label" style="font-size:11px;">First check — ${r.total_releases} ${unit}(s) recorded as seen. Only ${isPlaylist ? 'tracks added later' : 'later releases'} will be fetched.</div>
+        <div class="s-label u-fs-11">First check — ${r.total_releases} ${unit}(s) recorded as seen. Only ${isPlaylist ? 'tracks added later' : 'later releases'} will be fetched.</div>
       </div></div>`;
     }
     const releases = (r.new_releases || []).map((rel) =>
       isPlaylist
-        ? `<div class="s-label" style="font-size:11px;">· ${regEscapeHtml(rel.title)}</div>`
-        : `<div class="s-label" style="font-size:11px;">· ${regEscapeHtml(rel.title)}${rel.year ? ' (' + regEscapeHtml(rel.year) + ')' : ''} [${regEscapeHtml(rel.type)}]</div>`
+        ? `<div class="s-label u-fs-11">· ${regEscapeHtml(rel.title)}</div>`
+        : `<div class="s-label u-fs-11">· ${regEscapeHtml(rel.title)}${rel.year ? ' (' + regEscapeHtml(rel.year) + ')' : ''} [${regEscapeHtml(rel.type)}]</div>`
     ).join('');
     return `<div class="sort-item reg-item"><div class="reg-item-main">
       <span class="reg-url">${artist}</span>
-      <div class="s-label" style="font-size:11px;">${(r.new_releases || []).length} new ${unit}(s)${payload?.scheduled ? ' · scheduled check' : ''}</div>
+      <div class="s-label u-fs-11">${(r.new_releases || []).length} new ${unit}(s)${payload?.scheduled ? ' · scheduled check' : ''}</div>
       ${releases}
     </div></div>`;
   }).join('');
@@ -6614,24 +8999,25 @@ function healthRate(rate) {
   return rate === null || rate === undefined ? '—' : Math.round(rate * 100) + '%';
 }
 
-function healthColour(row) {
-  if (!row.attempts) return 'var(--muted)';
-  if (row.success_rate >= 0.9) return 'var(--green, #1ed760)';
-  if (row.success_rate >= 0.5) return 'var(--yellow, #f0c674)';
-  return 'var(--red)';
+/** The tone (see [data-tone] in styles.css) of an extension's success rate. */
+function healthTone(row) {
+  if (!row.attempts) return 'muted';
+  if (row.success_rate >= 0.9) return 'ok';
+  if (row.success_rate >= 0.5) return 'warn';
+  return 'error';
 }
 
 async function loadExtensionHealth() {
   const list = $('ext-health-list');
   if (!list) return;
   if (!window.pywebview?.api?.get_extension_health) {
-    list.innerHTML = '<div class="s-label" style="font-size:11.5px;">Extension health is unavailable in this build.</div>';
+    list.innerHTML = '<div class="s-label u-fs-11_5">Extension health is unavailable in this build.</div>';
     return;
   }
   try {
     renderExtensionHealth(await window.pywebview.api.get_extension_health());
   } catch (e) {
-    list.innerHTML = '<div class="s-label" style="font-size:11.5px;color:var(--red);">Unable to load extension health.</div>';
+    list.innerHTML = '<div class="s-label u-fs-11_5 u-c-red">Unable to load extension health.</div>';
   }
 }
 
@@ -6640,12 +9026,12 @@ function renderExtensionHealth(data) {
   if (!list) return;
 
   if (data?.error) {
-    list.innerHTML = '<div class="s-label" style="font-size:11.5px;color:var(--red);">' + regEscapeHtml(data.error) + '</div>';
+    list.innerHTML = '<div class="s-label u-fs-11_5 u-c-red">' + regEscapeHtml(data.error) + '</div>';
     return;
   }
   const rows = data?.providers || [];
   if (!rows.length) {
-    list.innerHTML = '<div class="s-label" style="font-size:11.5px;">No extensions installed, and nothing has been downloaded yet.</div>';
+    list.innerHTML = '<div class="s-label u-fs-11_5">No extensions installed, and nothing has been downloaded yet.</div>';
     return;
   }
 
@@ -6655,16 +9041,16 @@ function renderExtensionHealth(data) {
       ? `${r.successes}/${r.attempts} succeeded · ~${r.avg_duration_s}s each`
       : 'never tried';
     const err = r.last_error
-      ? `<div class="s-label" style="font-size:11px;color:var(--red);">Last error: ${regEscapeHtml(r.last_error)}</div>`
+      ? `<div class="s-label u-fs-11 u-c-red">Last error: ${regEscapeHtml(r.last_error)}</div>`
       : '';
     return `
       <div class="sort-item reg-item">
         <div class="reg-item-main">
           <span class="reg-url">${regEscapeHtml(r.provider)}${version}</span>
-          <div class="s-label" style="font-size:11px;">${regEscapeHtml(detail)}</div>
+          <div class="s-label u-fs-11">${regEscapeHtml(detail)}</div>
           ${err}
         </div>
-        <span style="font-weight:600;font-size:13px;color:${healthColour(r)};">${healthRate(r.success_rate)}</span>
+        <span class="u-fw-600 u-fs-13" data-tone="${healthTone(r)}">${healthRate(r.success_rate)}</span>
       </div>`;
   }).join('');
 }
@@ -6680,6 +9066,291 @@ async function resetExtensionHealth() {
   }
 }
 
+// ── Extension settings (api_mixins/extension_settings.py) ─────────────────
+//
+// One collapsible card per JS extension that declares `settings` in its
+// manifest. Fields are rendered from the manifest's own types; the backend
+// validates again on save, so this is presentation only.
+
+// ── Self-hosted endpoints ─────────────────────────────────────────────────
+//
+// A shortcut to tidal-web's and qobuz-web's own "customEndpoint" settings
+// (plus qobuz-web's API key): the same values the extension cards below edit.
+
+const CUSTOM_ENDPOINTS = [
+  { ext: 'tidal-web', input: 'ce-tidal', note: 'ce-tidal-note', key: 'customEndpoint' },
+  { ext: 'qobuz-web', input: 'ce-qobuz', note: 'ce-qobuz-note', key: 'customEndpoint',
+    secret: { input: 'ce-qobuz-key', key: 'customEndpointApiKey' } },
+];
+
+function customEndpointSupport(info, key) {
+  if (!info || info.error) return 'not installed';
+  if (!(info.settings || []).some((s) => s.key === key)) return `v${info.version} — update the extension to use this`;
+  return '';
+}
+
+async function loadCustomEndpoints() {
+  const api = window.pywebview?.api;
+  if (!api?.get_extension_settings || !$('custom-endpoints')) return;
+  for (const item of CUSTOM_ENDPOINTS) {
+    let info = null;
+    try { info = await api.get_extension_settings(item.ext); } catch (e) { info = null; }
+    const problem = customEndpointSupport(info, item.key);
+    const input = $(item.input);
+    input.disabled = !!problem;
+    input.value = problem ? '' : (info.values?.[item.key] ?? '');
+    $(item.note).textContent = problem ? `${item.ext}: ${problem}` : `${item.ext} v${info.version}`;
+    if (item.secret) {
+      const secret = $(item.secret.input);
+      const supported = !problem && (info.settings || []).some((s) => s.key === item.secret.key);
+      secret.disabled = !supported;
+      secret.value = '';
+      secret.placeholder = (info?.secrets_set || []).includes(item.secret.key) ? 'Saved — leave empty to keep it' : 'Not set';
+    }
+  }
+}
+
+// The Test buttons: api_mixins/extension_settings.py test_custom_endpoint,
+// which checks the server's status route and one call that needs its
+// upstream account. An empty field tests the saved value.
+async function testCustomEndpoint(service) {
+  const api = window.pywebview?.api;
+  const item = CUSTOM_ENDPOINTS.find((e) => e.ext === `${service}-web`);
+  const out = $(`ce-${service}-result`);
+  const btn = $(`ce-${service}-test`);
+  if (!item || !out) return;
+  if (!api?.test_custom_endpoint) {
+    out.hidden = false;
+    out.className = 'ce-result bad';
+    out.textContent = 'Testing endpoints is unavailable in this build.';
+    return;
+  }
+  const url = $(item.input).value.trim();
+  const key = item.secret ? $(item.secret.input).value.trim() : '';
+  btn.disabled = true;
+  out.hidden = false;
+  out.className = 'ce-result';
+  out.textContent = 'Testing…';
+  try {
+    const res = await api.test_custom_endpoint(service, url, key);
+    out.className = `ce-result ${res?.ok ? 'good' : 'bad'}`;
+    out.textContent = res?.message || (res?.ok ? 'It works.' : 'The test failed.');
+  } catch (e) {
+    out.className = 'ce-result bad';
+    out.textContent = 'The test could not run.';
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+async function saveCustomEndpoints() {
+  const api = window.pywebview?.api;
+  if (!api?.save_extension_settings) return;
+  let saved = 0;
+  for (const item of CUSTOM_ENDPOINTS) {
+    const input = $(item.input);
+    if (input.disabled) continue;
+    const value = input.value.trim();
+    if (value && !/^https?:\/\/[^\/?#\s]+/i.test(value)) {
+      showToast(`${item.ext}: the endpoint must start with http:// or https://`, 'error');
+      return;
+    }
+    const values = { [item.key]: value };
+    if (item.secret && !$(item.secret.input).disabled) values[item.secret.key] = $(item.secret.input).value.trim();
+    try {
+      const res = await api.save_extension_settings(item.ext, values);
+      if (res?.error) { showToast(`${item.ext}: ${res.error}`, 'error'); return; }
+      saved++;
+    } catch (e) {
+      showToast(`Could not save the ${item.ext} endpoint.`, 'error');
+      return;
+    }
+  }
+  showToast(saved ? 'Endpoints saved.' : 'No extension supports custom endpoints yet.', saved ? 'success' : 'error');
+  loadExtensionSettings();
+}
+
+async function loadExtensionSettings() {
+  loadCustomEndpoints();
+  const list = $('ext-settings-list');
+  if (!list) return;
+  if (!window.pywebview?.api?.list_extension_settings) {
+    list.innerHTML = '<div class="s-label u-fs-11_5">Extension settings are unavailable in this build.</div>';
+    return;
+  }
+  try {
+    renderExtensionSettings(await window.pywebview.api.list_extension_settings());
+  } catch (e) {
+    list.innerHTML = '<div class="s-label u-fs-11_5 u-c-red">Unable to load extension settings.</div>';
+  }
+}
+
+function extSettingFieldHtml(ext, entry, cardIdx) {
+  const id = `ext-set-${cardIdx}-${entry.key}`.replace(/[^A-Za-z0-9_-]/g, '_');
+  const attrs = `id="${id}" data-key="${regEscapeHtml(entry.key)}" data-type="${regEscapeHtml(entry.type)}"`;
+  const value = ext.values?.[entry.key];
+  const desc = entry.description
+    ? `<small>${regEscapeHtml(entry.description)}</small>`
+    : '';
+  const label = `<span class="s-label">${regEscapeHtml(entry.label)}${desc}</span>`;
+
+  if (entry.type === 'button') {
+    return `<div class="s-row">${label}
+      <button class="act-btn secondary u-p-6-14 u-fs-12" type="button"
+        onclick="runExtensionSettingAction('${regEscapeHtml(ext.name)}','${regEscapeHtml(entry.key)}')">${regEscapeHtml(entry.label)}</button>
+    </div>`;
+  }
+  if (entry.type === 'boolean') {
+    return `<div class="s-row">${label}
+      <label class="toggle"><input type="checkbox" ${attrs} ${value ? 'checked' : ''}><span class="toggle-sl"></span></label>
+    </div>`;
+  }
+  if (entry.type === 'select') {
+    const opts = (entry.options || []).map((o) =>
+      `<option value="${regEscapeHtml(o.value)}" ${String(o.value) === String(value) ? 'selected' : ''}>${regEscapeHtml(o.label)}</option>`
+    ).join('');
+    return `<div class="s-row">${label}<select ${attrs}>${opts}</select></div>`;
+  }
+  if (entry.secret) {
+    const isSet = (ext.secrets_set || []).includes(entry.key);
+    return `<div class="s-row">${label}
+      <input type="password" class="full" autocomplete="off" ${attrs}
+        placeholder="${isSet ? 'Saved — leave empty to keep it' : 'Not set'}" style="flex:1;min-width:200px;max-width:320px;">
+    </div>`;
+  }
+  // Free text, optionally with suggestions (e.g. a storefront list).
+  const listId = entry.options?.length ? `${id}-suggestions` : '';
+  const suggestions = listId
+    ? `<datalist id="${listId}">${entry.options.map((o) => `<option value="${regEscapeHtml(o.value)}">`).join('')}</datalist>`
+    : '';
+  const type = entry.type === 'number' ? 'number' : 'text';
+  return `<div class="s-row">${label}
+    <input type="${type}" class="full" ${attrs} ${listId ? `list="${listId}"` : ''}
+      value="${regEscapeHtml(value ?? '')}" placeholder="${regEscapeHtml(entry.default ?? '')}" style="flex:1;min-width:200px;max-width:320px;">
+    ${suggestions}
+  </div>`;
+}
+
+// "Allow local network access" (extensions/local_network.py). Extensions
+// are kept off private addresses; this lets one reach the server typed into
+// its own settings — a Jellyfin on 192.168.x.x — and nothing else on the LAN.
+// Shown only where a text setting holds a URL: elsewhere it would open nothing.
+function extLocalNetworkRowHtml(ext) {
+  const hosts = ext.local_network_hosts || [];
+  if (!hosts.length && !ext.local_network) return '';
+  const what = hosts.length
+    ? `Lets it reach ${hosts.map(regEscapeHtml).join(', ')} even on your home network. Nothing else on the local network is opened.`
+    : 'No server address is saved yet.';
+  return `<div class="s-row">
+    <span class="s-label">Allow local network access<small>${what}</small></span>
+    <label class="toggle"><input type="checkbox" ${ext.local_network ? 'checked' : ''}
+      onchange="setExtensionLocalNetwork('${regEscapeHtml(ext.name)}', this)"><span class="toggle-sl"></span></label>
+  </div>`;
+}
+
+async function setExtensionLocalNetwork(name, input) {
+  const api = window.pywebview?.api;
+  if (!api?.set_extension_local_network) return;
+  const wanted = !!input.checked;
+  try {
+    const res = await api.set_extension_local_network(name, wanted);
+    if (res?.error) throw new Error(res.error);
+    showToast(wanted
+      ? `${res.display_name || name} may now reach ${(res.local_network_hosts || []).join(', ') || 'its server'}.`
+      : `${res.display_name || name} is kept off the local network again.`);
+  } catch (e) {
+    input.checked = !wanted;
+    showToast(e?.message || 'Could not change local network access.', 'error');
+  }
+}
+
+function renderExtensionSettings(data) {
+  const list = $('ext-settings-list');
+  if (!list) return;
+  if (data?.error) {
+    list.innerHTML = '<div class="s-label u-fs-11_5 u-c-red">' + regEscapeHtml(data.error) + '</div>';
+    return;
+  }
+  const rows = data?.extensions || [];
+  if (!rows.length) {
+    list.innerHTML = '<div class="s-label u-fs-11_5">No installed extension has settings.</div>';
+    return;
+  }
+  list.innerHTML = rows.map((ext, idx) => `
+    <details class="sort-item reg-item" data-ext="${regEscapeHtml(ext.name)}" style="display:block;">
+      <summary class="u-cursor-pointer u-justify-space-between u-items-center u-gap-8" style="display:flex;">
+        <span class="reg-url">${regEscapeHtml(ext.display_name)}</span>
+        <span class="s-label u-fs-11">${regEscapeHtml(ext.name)} · v${regEscapeHtml(ext.version || '?')}</span>
+      </summary>
+      <div class="u-mt-10">
+        ${ext.settings.map((entry) => extSettingFieldHtml(ext, entry, idx)).join('')}
+        ${extLocalNetworkRowHtml(ext)}
+        <div class="s-row u-justify-flex-end u-gap-8">
+          <button class="act-btn secondary u-p-6-14 u-fs-12" type="button"
+            onclick="resetExtensionSettings('${regEscapeHtml(ext.name)}')">Reset to defaults</button>
+          <button class="act-btn primary u-p-6-14 u-fs-12" type="button"
+            onclick="saveExtensionSettings('${regEscapeHtml(ext.name)}', this)">Save</button>
+        </div>
+      </div>
+    </details>`).join('');
+}
+
+function collectExtensionSettings(card) {
+  const values = {};
+  card.querySelectorAll('[data-key][data-type]').forEach((el) => {
+    const key = el.dataset.key;
+    const type = el.dataset.type;
+    if (type === 'button') return;
+    if (type === 'boolean') values[key] = !!el.checked;
+    else values[key] = el.value;
+  });
+  return values;
+}
+
+async function saveExtensionSettings(name, btn) {
+  const card = btn.closest('details[data-ext]');
+  if (!card) return;
+  try {
+    const res = await window.pywebview.api.save_extension_settings(name, collectExtensionSettings(card));
+    if (res?.error) {
+      showToast(res.error, 'error');
+      return;
+    }
+    showToast(`Settings saved for ${res.display_name || name}.`);
+    await loadExtensionSettings();
+  } catch (e) {
+    showToast('Could not save the extension settings.', 'error');
+  }
+}
+
+async function resetExtensionSettings(name) {
+  if (!confirm(`Reset every setting of ${name} to its default?`)) return;
+  try {
+    const res = await window.pywebview.api.reset_extension_settings(name);
+    if (res?.error) {
+      showToast(res.error, 'error');
+      return;
+    }
+    showToast(`Settings of ${res.display_name || name} reset.`);
+    loadExtensionSettings();
+  } catch (e) {
+    showToast('Could not reset the extension settings.', 'error');
+  }
+}
+
+async function runExtensionSettingAction(name, key) {
+  try {
+    const res = await window.pywebview.api.run_extension_setting_action(name, key);
+    if (res?.error) {
+      showToast(res.error, 'error');
+      return;
+    }
+    showToast('Done.');
+  } catch (e) {
+    showToast('The extension action failed.', 'error');
+  }
+}
+
 // ── Signed sessions (core/signed_session_status.py) ───────────────────────
 //
 // Read from disk, no network. The expiry is sent as seconds-from-now and
@@ -6689,11 +9360,11 @@ async function resetExtensionHealth() {
 let signedSessionsTimer = null;
 
 const SIGNED_STATE = {
-  active: ['active', 'var(--green, #1ed760)'],
-  refresh_due: ['refresh due', 'var(--yellow, #f0c674)'],
-  expired: ['expired', 'var(--red)'],
-  unverified: ['not verified', 'var(--muted)'],
-  orphaned: ['orphaned', 'var(--muted)'],
+  active: ['active', 'ok'],
+  refresh_due: ['refresh due', 'warn'],
+  expired: ['expired', 'error'],
+  unverified: ['not verified', 'muted'],
+  orphaned: ['orphaned', 'muted'],
 };
 
 function signedDuration(seconds) {
@@ -6713,13 +9384,13 @@ async function loadSignedSessions() {
   const list = $('signed-sessions-list');
   if (!list) return;
   if (!window.pywebview?.api?.get_signed_sessions) {
-    list.innerHTML = '<div class="s-label" style="font-size:11.5px;">Signed sessions are unavailable in this build.</div>';
+    list.innerHTML = '<div class="s-label u-fs-11_5">Signed sessions are unavailable in this build.</div>';
     return;
   }
   try {
     renderSignedSessions(await window.pywebview.api.get_signed_sessions());
   } catch (e) {
-    list.innerHTML = '<div class="s-label" style="font-size:11.5px;color:var(--red);">Unable to load signed sessions.</div>';
+    list.innerHTML = '<div class="s-label u-fs-11_5 u-c-red">Unable to load signed sessions.</div>';
   }
 }
 
@@ -6729,18 +9400,18 @@ function renderSignedSessions(data) {
   if (signedSessionsTimer) { clearInterval(signedSessionsTimer); signedSessionsTimer = null; }
 
   if (data?.error) {
-    list.innerHTML = '<div class="s-label" style="font-size:11.5px;color:var(--red);">' + regEscapeHtml(data.error) + '</div>';
+    list.innerHTML = '<div class="s-label u-fs-11_5 u-c-red">' + regEscapeHtml(data.error) + '</div>';
     return;
   }
   const rows = data?.sessions || [];
   if (!rows.length) {
-    list.innerHTML = '<div class="s-label" style="font-size:11.5px;">No signed sessions stored yet — one is created the first time an extension needs it.</div>';
+    list.innerHTML = '<div class="s-label u-fs-11_5">No signed sessions stored yet — one is created the first time an extension needs it.</div>';
     return;
   }
 
   const loadedAt = Date.now();
   list.innerHTML = rows.map((r, i) => {
-    const [stateLabel, colour] = SIGNED_STATE[r.state] || [r.state, 'var(--muted)'];
+    const [stateLabel, tone] = SIGNED_STATE[r.state] || [r.state, 'muted'];
     const version = r.version ? ' · v' + regEscapeHtml(r.version) : '';
     const details = [];
     if (r.kind !== 'gateway' && r.extensions?.length) details.push('used by ' + r.extensions.join(', '));
@@ -6748,16 +9419,16 @@ function renderSignedSessions(data) {
     if (r.capabilities?.length) details.push(r.capabilities.join(', '));
     if (r.auth_paused_s) details.push('verification paused ' + signedDuration(r.auth_paused_s));
     const clearBtn = r.state === 'unverified' ? '' :
-      `<button class="act-btn secondary" type="button" style="padding:4px 10px;font-size:11px;" data-signed-clear="${regEscapeHtml(r.key)}" title="Drop this session so the next request verifies again.">Clear</button>`;
+      `<button class="act-btn secondary u-p-4-10 u-fs-11" type="button" data-signed-clear="${regEscapeHtml(r.key)}" title="Drop this session so the next request verifies again.">Clear</button>`;
     return `
       <div class="sort-item reg-item">
         <div class="reg-item-main">
           <span class="reg-url">${regEscapeHtml(r.label)}${version}</span>
-          <div class="s-label" style="font-size:11px;" data-signed-expiry="${i}"></div>
-          ${details.length ? `<div class="s-label" style="font-size:11px;">${regEscapeHtml(details.join(' · '))}</div>` : ''}
+          <div class="s-label u-fs-11" data-signed-expiry="${i}"></div>
+          ${details.length ? `<div class="s-label u-fs-11">${regEscapeHtml(details.join(' · '))}</div>` : ''}
         </div>
-        <span style="display:flex;align-items:center;gap:8px;">
-          <span style="font-weight:600;font-size:12px;color:${colour};">${regEscapeHtml(stateLabel)}</span>
+        <span class="u-items-center u-gap-8" style="display:flex;">
+          <span class="u-fw-600 u-fs-12" data-tone="${tone}">${regEscapeHtml(stateLabel)}</span>
           ${clearBtn}
         </span>
       </div>`;
@@ -6875,7 +9546,7 @@ function statsTile(label, value, hint) {
 // relative to the largest value so the shape of the list is readable at a
 // glance rather than needing the numbers to be compared by eye.
 function statsBars(rows, formatValue) {
-  if (!rows.length) return '<div class="s-label" style="font-size:11.5px;">Nothing here yet.</div>';
+  if (!rows.length) return '<div class="s-label u-fs-11_5">Nothing here yet.</div>';
   const peak = Math.max(...rows.map((row) => row.value)) || 1;
   return rows.map((row) => `
     <div class="stat-bar-row">
@@ -6889,7 +9560,7 @@ function statsSection(title, inner, note) {
   return `
     <div class="s-section">
       <div class="s-title">${regEscapeHtml(title)}</div>
-      ${note ? `<div class="s-label" style="font-size:11px;margin:-2px 0 10px;">${regEscapeHtml(note)}</div>` : ''}
+      ${note ? `<div class="s-label u-fs-11 u-m-n2-0-10">${regEscapeHtml(note)}</div>` : ''}
       ${inner}
     </div>`;
 }
@@ -6916,16 +9587,15 @@ async function loadStatsSmbDestinations() {
     return;
   }
   try {
-    const profiles = await window.pywebview.api.list_network_destinations();
+    // An HTTP(S) upload destination cannot be listed, so it is no library.
+    const profiles = (await window.pywebview.api.list_network_destinations())
+      .filter(profile => profile.type !== 'http');
     select.replaceChildren(new Option(
       profiles.length ? 'Select network library…' : 'No saved network destinations',
       '',
     ));
     for (const profile of profiles) {
-      const target = profile.type === 'webdav'
-        ? profile.url
-        : `${profile.host}/${profile.share}`;
-      select.add(new Option(`${profile.name} — ${target}`, profile.id));
+      select.add(new Option(`${profile.name} — ${networkDestinationTarget(profile)}`, profile.id));
     }
     select.value = profiles.some(profile => profile.id === previous) ? previous : '';
     select.disabled = profiles.length === 0 || statsSmbScanActive;
@@ -6951,7 +9621,7 @@ async function scanSmbLibrary() {
   button.disabled = true;
   button.classList.add('ta-loading');
   setStatsSmbStatus(`Connecting to ${protocol} library…`);
-  $('stats-body').innerHTML = `<div class="s-label" style="font-size:11.5px;">Scanning ${protocol} library…</div>`;
+  $('stats-body').innerHTML = `<div class="s-label u-fs-11_5">Scanning ${protocol} library…</div>`;
   try {
     const result = await window.pywebview.api.scan_smb_library(profileId);
     if (result?.status === 'error') throw new Error(result.error || 'Could not start network scan.');
@@ -6993,15 +9663,15 @@ async function loadStats() {
   if (!body) return;
   void loadStatsSmbDestinations();
   if (!window.pywebview?.api?.get_stats) {
-    body.innerHTML = '<div class="s-label" style="font-size:11.5px;">Statistics are unavailable in this build.</div>';
+    body.innerHTML = '<div class="s-label u-fs-11_5">Statistics are unavailable in this build.</div>';
     return;
   }
-  body.innerHTML = '<div class="s-label" style="font-size:11.5px;">Loading…</div>';
+  body.innerHTML = '<div class="s-label u-fs-11_5">Loading…</div>';
   try {
     const [year, days] = statsPeriodArgs();
     renderStats(await window.pywebview.api.get_stats(year, days, 10));
   } catch (e) {
-    body.innerHTML = '<div class="s-label" style="font-size:11.5px;color:var(--red);">Could not read the download log.</div>';
+    body.innerHTML = '<div class="s-label u-fs-11_5 u-c-red">Could not read the download log.</div>';
   }
 }
 
@@ -7009,7 +9679,7 @@ function renderStats(doc) {
   const body = $('stats-body');
   if (!body) return;
   if (!doc || doc.error) {
-    body.innerHTML = `<div class="s-label" style="font-size:11.5px;color:var(--red);">${regEscapeHtml(doc?.error || 'No data.')}</div>`;
+    body.innerHTML = `<div class="s-label u-fs-11_5 u-c-red">${regEscapeHtml(doc?.error || 'No data.')}</div>`;
     return;
   }
 
@@ -7133,7 +9803,7 @@ function renderStats(doc) {
   if (facts.length) {
     sections.push(statsSection(
       'Highlights',
-      facts.map((fact) => `<div class="s-label" style="font-size:12px;line-height:1.9;">${regEscapeHtml(fact)}</div>`).join(''),
+      facts.map((fact) => `<div class="s-label u-fs-12 u-lh-1_9">${regEscapeHtml(fact)}</div>`).join(''),
     ));
   }
 

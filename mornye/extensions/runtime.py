@@ -19,7 +19,7 @@ import shutil
 import subprocess
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -28,7 +28,8 @@ from typing_extensions import Self
 if TYPE_CHECKING:
     from collections.abc import Awaitable
 
-from .sandbox import build_env, describe
+from .sandbox import GRANTED_HOSTS_ENV, build_env, describe
+from .storage import ExtensionStorage
 
 logger = logging.getLogger(__name__)
 
@@ -89,8 +90,14 @@ class JSRuntime:
         session_handler: Callable[[str, str, Any, dict], Awaitable[dict]] | None = None,
         cancelled_probe: Callable[[], bool] | None = None,
         ext_name: str = "",
+        granted_hosts: Sequence[str] = (),
+        storage: ExtensionStorage | None = None,
     ) -> None:
         self.ext_path = Path(ext_path)
+        # Where `storage.set` lands between runs (extensions/storage.py).
+        # None — a bare runtime in a test — keeps the old memory-only
+        # behaviour.
+        self.storage = storage
         self.settings = settings or {}
         self.node_executable = node_executable
         self.startup_timeout = startup_timeout
@@ -106,6 +113,9 @@ class JSRuntime:
         # then (core/provider_cooldown.py). Unnamed — a bare JSRuntime in a
         # test — they stay on this module's logger, as they always were.
         self.ext_name = ext_name
+        # Hosts from the extension's "grantsNetwork" settings: _netguard.js
+        # lets these through even when they are private or local.
+        self.granted_hosts = tuple(granted_hosts)
         self._ext_logger = (
             logging.getLogger(f"{__name__}.{ext_name}") if ext_name else logger
         )
@@ -201,7 +211,14 @@ class JSRuntime:
                     f"{node_options} --require {quote_node_option(guard)}".strip()
                 )
 
-        env = build_env({"NODE_OPTIONS": node_options} if node_options else None)
+        extra_env = {GRANTED_HOSTS_ENV: ",".join(self.granted_hosts)}
+        if self.storage is not None:
+            saved = self.storage.load()
+            if saved:
+                extra_env["MORNYE_EXT_STORAGE"] = json.dumps(saved)
+        if node_options:
+            extra_env["NODE_OPTIONS"] = node_options
+        env = build_env(extra_env)
         logger.debug("[ExtRuntime] %s", describe())
 
         self._proc = subprocess.Popen(
@@ -437,6 +454,23 @@ class JSRuntime:
             level = msg.get("level", "info")
             log = self._ext_logger
             getattr(log, level, log.info)("[EXT] %s", msg.get("msg", ""))
+            return
+        if msg.get("type") == "storage_write":
+            if self.storage is not None:
+                key = msg.get("key")
+                if not isinstance(key, str):
+                    logger.warning("[JSRuntime] ignored storage write with invalid key")
+                    return
+                try:
+                    self.storage.apply(
+                        str(msg.get("op", "")),
+                        key,
+                        msg.get("value"),
+                    )
+                except Exception as exc:
+                    logger.warning(
+                        "[JSRuntime] could not save extension storage: %s", exc
+                    )
             return
         if msg.get("type") == "session_signed_fetch":
             self._handle_session_signed_fetch(msg)

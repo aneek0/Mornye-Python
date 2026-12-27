@@ -172,6 +172,15 @@ def _isolated_extension_dir(request, monkeypatch, tmp_path_factory):
 
 
 @pytest.fixture(autouse=True)
+def _isolated_extension_storage(monkeypatch, tmp_path_factory):
+    """Keeps extension `storage.set` (extensions/storage.py) out of ~/.mornye
+    and away from the real OS credential store."""
+    base = tmp_path_factory.mktemp("extension_storage")
+    monkeypatch.setattr("mornye.extensions.storage.storage_dir", lambda: base)
+    monkeypatch.setenv("MORNYE_EXT_STORAGE_NO_KEYRING", "1")
+
+
+@pytest.fixture(autouse=True)
 def _no_extension_enrichment(request, monkeypatch):
     """Keeps tagging from starting Node runtimes and reaching the services.
 
@@ -228,6 +237,24 @@ def _no_system_clipboard(request, monkeypatch):
     from mornye.tui import clipboard
 
     monkeypatch.setattr(clipboard, "_native_command", lambda: None)
+
+
+@pytest.fixture(autouse=True)
+def _no_pypi_version_lookup(monkeypatch):
+    """The TUI banner asks PyPI for the latest version; never from a test."""
+    from mornye.tui import branding
+
+    monkeypatch.setattr(branding, "FETCH_PUBLISHED", False)
+    monkeypatch.setattr(branding, "_PUBLISHED_VERSION", "")
+
+
+@pytest.fixture(autouse=True)
+def _isolated_staged_queue(monkeypatch, tmp_path_factory):
+    """The Queue page's to-do list lives in the cache dir; never the real one."""
+    from mornye.core import staged_queue
+
+    path = tmp_path_factory.mktemp("staged") / "staged-queue.json"
+    monkeypatch.setattr(staged_queue, "_file", lambda: path)
 
 
 @pytest.fixture(autouse=True)

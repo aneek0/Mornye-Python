@@ -43,7 +43,11 @@ from .core.animated_artwork import (
 from .core.notifiers import EVENTS as NOTIFY_EVENTS
 from .core.notifiers import KINDS as NOTIFY_KINDS
 from .core.notifiers import NOTIFY_TOKEN_ENV, NOTIFY_URL_ENV
+from .core.notifiers import resolve_chat_id as resolve_notify_chat_id
+from .core.notifiers import resolve_kind as resolve_notify_kind
+from .core.notifiers import resolve_on as resolve_notify_on
 from .core.output_sink import sink_active
+from .core.playlist_sync import library_scan_dirs_from
 from .core.report import RunReport
 from .core.transcode import LOSSLESS_FORMATS, SUPPORTED_FORMATS
 from .downloader import DownloadOptions
@@ -55,6 +59,38 @@ from .extensions.trust import TRUST_TIERS
 # Test and embedding compatibility hook. Normal CLI construction goes through
 # LegacyDownloadAdapter; hosts may still inject the historical factory.
 MornyeDownloader: Any | None = None
+
+
+#: Lyrics providers built in (core/lyrics.py). An installed extension of type
+#: lyrics_provider is named ext:<name> (core/extension_lyrics.py).
+_BUILTIN_LYRICS_PROVIDERS = (
+    "spotify",
+    "apple",
+    "deezer",
+    "genius",
+    "netease",
+    "qq",
+    "youtube",
+    "kugou",
+    "musixmatch",
+    "amazon",
+    "lrclib",
+    "binilyrics",
+    "unison",
+    "jiosaavn",
+)
+
+
+def _lyrics_provider_arg(value: str) -> str:
+    value = str(value).strip()
+    if value in _BUILTIN_LYRICS_PROVIDERS:
+        return value
+    if value.startswith("ext:") and len(value) > len("ext:"):
+        return value
+    raise argparse.ArgumentTypeError(
+        f"invalid choice: {value!r} (choose from "
+        f"{', '.join(_BUILTIN_LYRICS_PROVIDERS)}, or ext:<extension name>)"
+    )
 
 
 def _legacy_adapter(options: DownloadOptions) -> LegacyDownloadAdapter:
@@ -432,7 +468,9 @@ def parse_args(profile_defaults: dict | None = None) -> argparse.Namespace:
         "ISRC — are matched against the catalogue. Exports from Exportify, "
         "Soundiiz, TuneMyMusic and a plain one-link-per-line file are all "
         "understood without configuration: the delimiter is detected and the "
-        "columns are matched by name. The whole file is treated as one "
+        "columns are matched by name. An M3U/M3U8 playlist works too: links "
+        "are kept, local files are identified by their tags, and other "
+        "entries by their #EXTINF line or file name. The whole file is treated as one "
         "playlist (see --playlist): duplicated rows are downloaded once, "
         "tracks already in DEST are skipped, and an M3U named after the file "
         "is written next to them (--m3u none disables it).",
@@ -525,7 +563,7 @@ def parse_args(profile_defaults: dict | None = None) -> argparse.Namespace:
         "--smb-destination",
         default=pd.get("network_destination", pd.get("smb_destination", None)),
         metavar="ID",
-        help="Send completed files to a saved SMB or WebDAV destination. The password is "
+        help="Send completed files to a saved SMB, WebDAV or HTTP(S) upload destination. The password is "
         "prompted securely and is never accepted as a command-line argument.",
         dest="smb_destination",
     )
@@ -534,9 +572,10 @@ def parse_args(profile_defaults: dict | None = None) -> argparse.Namespace:
         "-q",
         default=pd.get("quality", "LOSSLESS"),
         help="Quality: HI_RES_LOSSLESS (best available) or LOSSLESS. "
-        "DOLBY_ATMOS is also accepted but is Tidal-exclusive — any other "
-        "provider falls back to HI_RES_LOSSLESS instead of using it. "
-        "Legacy provider-specific values remain accepted. Default: LOSSLESS",
+        "DOLBY_ATMOS is also accepted: services whose extension offers an "
+        "Atmos quality use it, the others fall back to HI_RES_LOSSLESS. "
+        "Each extension maps the tier onto its own quality options "
+        "(see --ext-quality). Default: LOSSLESS",
     )
     # A pair rather than a lone --no-fallback: a profile can set
     # allow_fallback=False, and without --fallback there would be no way to
@@ -547,14 +586,16 @@ def parse_args(profile_defaults: dict | None = None) -> argparse.Namespace:
         dest="allow_fallback",
         default=pd.get("allow_fallback", True),
         help="Let a provider serve a lower tier when the requested --quality "
-        "is unavailable for a track (default: enabled).",
+        "is unavailable for a track; a Dolby Atmos HTTP 502 also tries "
+        "HI_RES_LOSSLESS, then LOSSLESS (default: enabled).",
     )
     parser.add_argument(
         "--no-fallback",
         action="store_false",
         dest="allow_fallback",
         help="Fail a track outright when the requested --quality is not "
-        "available, instead of accepting a lower tier.",
+        "available, instead of accepting a lower tier. A Dolby Atmos HTTP "
+        "502 fails the track as unavailable.",
     )
     parser.add_argument(
         "--use-track-numbers",
@@ -594,6 +635,17 @@ def parse_args(profile_defaults: dict | None = None) -> argparse.Namespace:
         help="Keep playlist downloads in the output directory.",
     )
     parser.add_argument(
+        "--library-scan-dir",
+        action="append",
+        dest="library_scan_dirs",
+        default=None,
+        metavar="DIR",
+        help="A folder that already holds music (an older library, another "
+        "downloader's output); repeat for several. Playlist tracks and single "
+        "tracks found there are not downloaded again, and the playlist's M3U "
+        "links to them where they are. Also MORNYE_LIBRARY_SCAN_DIRS.",
+    )
+    parser.add_argument(
         "--first-artist-only",
         action="store_true",
         dest="first_artist_only",
@@ -622,14 +674,36 @@ def parse_args(profile_defaults: dict | None = None) -> argparse.Namespace:
         default=pd.get("qobuz_local_api_url", None),
         dest="qobuz_local_api_url",
         metavar="URL",
+        help="Custom Qobuz download endpoint (qobuz-rest-api compatible) for "
+        "this run: sets qobuz-web's customEndpoint without saving it. Use "
+        "--ext-set qobuz-web.customEndpoint=URL to save it.",
     )
     parser.add_argument(
         "--tidal-api",
         default=pd.get("tidal_custom_api", None),
         dest="tidal_custom_api",
         metavar="URL",
-        help="URL of a self-hosted hifi-api instance (https://github.com/binimum/hifi-api). "
-        "Takes priority over built-in API pool.",
+        help="Custom Tidal download endpoint (hifi-api compatible) for this "
+        "run: sets tidal-web's customEndpoint without saving it. Use "
+        "--ext-set tidal-web.customEndpoint=URL to save it.",
+    )
+    parser.add_argument(
+        "--qobuz-api-key",
+        default=None,
+        dest="qobuz_api_key",
+        metavar="KEY",
+        help="X-API-Key for the custom Qobuz endpoint (--qobuz-local-api) for "
+        "this run. Use --ext-set qobuz-web.customEndpointApiKey=KEY to save it.",
+    )
+    parser.add_argument(
+        "--ext-quality",
+        action="append",
+        default=None,
+        dest="ext_quality",
+        metavar="SERVICE=ID",
+        help="Use one of an extension's own quality options for a service, "
+        "e.g. --ext-quality amazon=ac4. Repeatable. The ids are listed by "
+        "--ext-settings <extension>. Overrides --quality for that service.",
     )
     parser.add_argument(
         "--registries",
@@ -813,22 +887,12 @@ def parse_args(profile_defaults: dict | None = None) -> argparse.Namespace:
         nargs="+",
         default=pd.get("lyrics_providers", ["apple", "binilyrics", "lrclib"]),
         dest="lyrics_providers",
-        choices=[
-            "spotify",
-            "apple",
-            "deezer",
-            "genius",
-            "netease",
-            "qq",
-            "youtube",
-            "kugou",
-            "musixmatch",
-            "amazon",
-            "lrclib",
-            "binilyrics",
-            "unison",
-            "jiosaavn",
-        ],
+        type=_lyrics_provider_arg,
+        metavar="PROVIDER",
+        help=(
+            f"in order of preference: {', '.join(_BUILTIN_LYRICS_PROVIDERS)}, "
+            "or ext:<name> for an installed extension that supplies lyrics"
+        ),
     )
     lyrics_grp.add_argument(
         "--apple-lyrics-line-synced",
@@ -981,6 +1045,27 @@ def parse_args(profile_defaults: dict | None = None) -> argparse.Namespace:
         help="Keep the original downloaded file next to the transcoded one "
         "(default: the source is deleted after a successful conversion)",
     )
+    transcode_grp.add_argument(
+        "--transcode-max-rate",
+        type=int,
+        default=pd.get("transcode_max_sample_rate", 0),
+        dest="transcode_max_sample_rate",
+        metavar="HZ",
+        help="Cap the converted file's sample rate (e.g. 48000 or 44100). "
+        "Higher sources are resampled within their family (192k → 48k, "
+        "176.4k → 44.1k), with SoXR when ffmpeg has it. Applies even when "
+        "the download is already in the --transcode format. Default: no cap.",
+    )
+    transcode_grp.add_argument(
+        "--transcode-max-depth",
+        type=int,
+        choices=[16, 24],
+        default=pd.get("transcode_max_bit_depth", 0) or None,
+        dest="transcode_max_bit_depth",
+        metavar="BITS",
+        help="Cap a lossless conversion's bit depth to 16 or 24, with "
+        "triangular dither. Default: no cap.",
+    )
 
     # ── Quality Verification ────────────────────────────────────────────────
     verify_grp = parser.add_argument_group("Quality Verification")
@@ -1064,7 +1149,8 @@ def parse_args(profile_defaults: dict | None = None) -> argparse.Namespace:
         choices=list(NOTIFY_KINDS),
         default=None,
         help="Send run results to a webhook, Discord, Telegram or ntfy. "
-        "Off unless given; nothing is built in.",
+        "Falls back to $MORNYE_NOTIFY (which also covers GUI and --web "
+        "downloads). Off unless one is given; nothing is built in.",
     )
     notify_grp.add_argument(
         "--notify-url",
@@ -1081,15 +1167,20 @@ def parse_args(profile_defaults: dict | None = None) -> argparse.Namespace:
         f"back to ${NOTIFY_TOKEN_ENV}.",
     )
     notify_grp.add_argument(
-        "--notify-chat-id", dest="notify_chat_id", default="", metavar="ID"
+        "--notify-chat-id",
+        dest="notify_chat_id",
+        default="",
+        metavar="ID",
+        help="Telegram chat id. Falls back to $MORNYE_NOTIFY_CHAT_ID.",
     )
     notify_grp.add_argument(
         "--notify-on",
         dest="notify_on",
         choices=list(NOTIFY_EVENTS),
-        default="summary",
+        default=None,
         help="'summary' (default) sends one message for the whole run; "
-        "'success'/'failure'/'both' send one per track.",
+        "'success'/'failure'/'both' send one per track. Falls back to "
+        "$MORNYE_NOTIFY_ON.",
     )
 
     output_grp = parser.add_argument_group("Output")
@@ -1422,6 +1513,7 @@ def _subscription_downloader(profile_defaults: dict, output_dir_override: str | 
             use_artist_subfolders=pd.get("use_artist_subfolders", False),
             use_album_subfolders=pd.get("use_album_subfolders", False),
             create_playlist_subfolders=pd.get("create_playlist_subfolders", True),
+            library_scan_dirs=library_scan_dirs_from(pd.get("library_scan_dirs")),
             loop=None,
             quality=pd.get("quality", "LOSSLESS"),
             first_artist_only=pd.get("first_artist_only", False),
@@ -1457,6 +1549,8 @@ def _subscription_downloader(profile_defaults: dict, output_dir_override: str | 
             transcode_to=pd.get("transcode_to"),
             transcode_bitrate=pd.get("transcode_bitrate", "320k"),
             transcode_keep_original=pd.get("transcode_keep_original", False),
+            transcode_max_sample_rate=pd.get("transcode_max_sample_rate", 0),
+            transcode_max_bit_depth=pd.get("transcode_max_bit_depth", 0),
             max_concurrent_downloads=pd.get("max_concurrent_downloads", 2),
             verify_hires=pd.get("verify_hires", False),
             redownload_fake_hires=pd.get("redownload_fake_hires", False),
@@ -1608,6 +1702,88 @@ async def _resolve_csv_async(
     return resolution
 
 
+def _parse_ext_quality(values: list[str] | None) -> dict[str, str]:
+    """``["amazon=ac4", "tidal=LOSSLESS"]`` → ``{"amazon": "ac4", ...}``."""
+    choices: dict[str, str] = {}
+    for item in values or []:
+        service, sep, quality_id = str(item).partition("=")
+        if not sep or not service.strip() or not quality_id.strip():
+            print(
+                f"Ignoring --ext-quality {item!r}: expected SERVICE=ID",
+                file=sys.stderr,
+            )
+            continue
+        choices[service.strip().removeprefix("ext:")] = quality_id.strip()
+    return choices
+
+
+def _ext_settings_command(show: str | None, assignments: list[str]) -> int:
+    """``--ext-settings NAME`` lists an extension's settings and qualities;
+    ``--ext-set NAME.KEY=VALUE`` (repeatable) validates and saves them.
+
+    Returns the process exit code.
+    """
+    from .extensions.catalog import extension_id
+    from .extensions.manager import ExtensionManager
+
+    manager = ExtensionManager(auto_install_downloads=False)
+
+    updates: dict[str, dict[str, str]] = {}
+    for item in assignments:
+        target, sep, value = str(item).partition("=")
+        name, dot, key = target.partition(".")
+        if not sep or not dot or not name or not key:
+            print(
+                f"Error: --ext-set expects NAME.KEY=VALUE, got {item!r}",
+                file=sys.stderr,
+            )
+            return 2
+        updates.setdefault(extension_id(name, manager), {})[key] = value
+
+    for name, values in updates.items():
+        try:
+            manager.update_settings(name, values)
+        except ValueError as e:
+            print(f"Error ({name}): {e}", file=sys.stderr)
+            return 1
+        with contextlib.suppress(Exception):
+            from .core.extension_enrichment import close_extension_provider
+
+            close_extension_provider(name)
+        print(f"Saved settings for {name}: {', '.join(sorted(values))}")
+
+    if show is None:
+        return 0
+
+    ext = manager.get_installed(extension_id(show, manager))
+    if ext is None:
+        print(f"Error: extension '{show}' is not installed.", file=sys.stderr)
+        return 1
+    values = manager.load_settings(ext.name)
+    print(f"{ext.display_name or ext.name} ({ext.name} v{ext.version}, {ext.runtime})")
+    if not ext.settings_schema:
+        print("  No settings.")
+    for entry in ext.settings_schema:
+        if entry["type"] == "button":
+            print(f"  {entry['key']}  [action: {entry.get('action') or '-'}]")
+            continue
+        setting_value: Any = values.get(entry["key"], entry.get("default"))
+        if entry.get("secret") and setting_value:
+            setting_value = "(set)"
+        choices = ""
+        if entry["options"]:
+            choices = "  {" + ", ".join(o["value"] for o in entry["options"]) + "}"
+        print(f"  {entry['key']} = {setting_value!r}  ({entry['type']}){choices}")
+        if entry.get("description"):
+            print(f"      {entry['description']}")
+    if ext.quality_options:
+        print("Quality options (for --ext-quality):")
+        for option in ext.quality_options:
+            kind = f" [{option['kind']}]" if option.get("kind") else ""
+            print(f"  {option['id']}{kind} — {option.get('label') or ''}")
+    return 0
+
+
 async def _run_download_async(
     url: str | list[str],
     *,
@@ -1641,6 +1817,8 @@ async def _run_download_async(
     transcode_to: str | None = None,
     transcode_bitrate: str = "320k",
     transcode_keep_original: bool = False,
+    transcode_max_sample_rate: int = 0,
+    transcode_max_bit_depth: int = 0,
     playlist_urls: list[str] | None = None,
     csv_path: str | None = None,
     csv_min_score: float = 0.62,
@@ -1648,7 +1826,9 @@ async def _run_download_async(
     csv_delimiter: str | None = None,
     csv_unresolved: str | None = None,
     m3u_format: str = "m3u8",
+    library_scan_dirs: list[str] | None = None,
     max_concurrent_downloads: int = 2,
+    extension_quality: dict[str, str] | None = None,
     verify_hires: bool = False,
     redownload_fake_hires: bool = False,
     save_lrc: bool = False,
@@ -1778,7 +1958,9 @@ async def _run_download_async(
         allow_fallback=allow_fallback,
         use_album_subfolders=use_album_subfolders,
         create_playlist_subfolders=create_playlist_subfolders,
+        library_scan_dirs=library_scan_dirs_from(library_scan_dirs),
         quality=quality,
+        extension_quality=dict(extension_quality or {}),
         first_artist_only=first_artist_only,
         artist_separator=artist_separator,
         output_path=output_path,
@@ -1798,6 +1980,8 @@ async def _run_download_async(
         transcode_to=transcode_to,
         transcode_bitrate=transcode_bitrate,
         transcode_keep_original=transcode_keep_original,
+        transcode_max_sample_rate=transcode_max_sample_rate,
+        transcode_max_bit_depth=transcode_max_bit_depth,
         max_concurrent_downloads=max(1, max_concurrent_downloads),
         verify_hires=verify_hires,
         redownload_fake_hires=redownload_fake_hires,
@@ -1860,8 +2044,12 @@ async def _run_download_async(
                 adapter = _legacy_adapter(opts)
                 await adapter.run_async(url, loop_minutes=loop)
             else:
+                from .application.metadata_service import MetadataService
+
                 service = DownloadService(
-                    provider_executor=LegacyDownloadAdapter.from_options(opts)
+                    provider_executor=LegacyDownloadAdapter.from_options(opts),
+                    # Real metadata, not the compatibility stub (see app.py).
+                    metadata_service=MetadataService(compatibility_fallback=False),
                 )
                 await service.download(
                     DownloadRequest(
@@ -2012,6 +2200,7 @@ async def run_download_from_cfg(cfg: dict, log_level: int) -> None:
             use_artist_subfolders=cfg.get("use_artist_subfolders", False),
             use_album_subfolders=cfg.get("use_album_subfolders", False),
             create_playlist_subfolders=cfg.get("create_playlist_subfolders", True),
+            library_scan_dirs=library_scan_dirs_from(cfg.get("library_scan_dirs")),
             quality=cfg.get("quality", "LOSSLESS"),
             first_artist_only=cfg.get("first_artist_only", False),
             artist_separator=cfg.get("artist_separator"),
@@ -2044,7 +2233,10 @@ async def run_download_from_cfg(cfg: dict, log_level: int) -> None:
             transcode_to=cfg.get("transcode_to"),
             transcode_bitrate=cfg.get("transcode_bitrate", "320k"),
             transcode_keep_original=cfg.get("transcode_keep_original", False),
+            transcode_max_sample_rate=cfg.get("transcode_max_sample_rate", 0),
+            transcode_max_bit_depth=cfg.get("transcode_max_bit_depth", 0),
             max_concurrent_downloads=cfg.get("max_concurrent_downloads", 2),
+            extension_quality=dict(cfg.get("extension_quality") or {}),
             verify_hires=cfg.get("verify_hires", False),
             redownload_fake_hires=cfg.get("redownload_fake_hires", False),
         )
@@ -2448,13 +2640,35 @@ async def amain() -> None:
         hc_parser.add_argument("--lyrics-providers", nargs="+", default=None)
         hc_args, _ = hc_parser.parse_known_args(sys.argv[1:])
 
-        from .core.health_check import print_health_report, run_health_check
+        from .core.health_check import (
+            print_extension_health_report,
+            print_health_report,
+            run_extension_health_check,
+            run_health_check,
+        )
 
+        # The extensions' own checks first: they are what downloads need.
+        extension_rows = await run_extension_health_check()
+        if extension_rows:
+            print("Extensions:")
+            print_extension_health_report(extension_rows)
+            print("Lyrics:")
         results = await run_health_check(hc_args.lyrics_providers)
         print_health_report(results)
-        if not all(r.ok for r in results):
+        if not all(r.ok for r in results) or not all(
+            row["ok"] for row in extension_rows
+        ):
             sys.exit(1)
         return
+
+    if "--ext-settings" in sys.argv or "--ext-set" in sys.argv:
+        settings_parser = argparse.ArgumentParser(add_help=False)
+        settings_parser.add_argument("--ext-settings", dest="show", default=None)
+        settings_parser.add_argument(
+            "--ext-set", dest="assignments", action="append", default=[]
+        )
+        settings_args, _ = settings_parser.parse_known_args(sys.argv[1:])
+        sys.exit(_ext_settings_command(settings_args.show, settings_args.assignments))
 
     if "--ext-scaffold" in sys.argv:
         scaffold_parser = argparse.ArgumentParser(add_help=False)
@@ -2540,6 +2754,42 @@ async def amain() -> None:
         for idx, name in enumerate(names, start=1):
             print(f"signer-{idx}: {name or '(unnamed)'}")
         return
+
+    if _argv_has("--split-cue"):
+        # Single-file album + .cue → one file per track (core/cue_split.py).
+        # The source is never modified; existing outputs are kept unless
+        # --cue-overwrite is given.
+        cue_parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
+        cue_parser.add_argument("--split-cue", dest="path", required=True)
+        cue_parser.add_argument("--cue-output", dest="output_dir", default=None)
+        cue_parser.add_argument(
+            "--cue-format", dest="fmt", default="flac", choices=["flac", "alac", "wav"]
+        )
+        cue_parser.add_argument("--cue-encoding", dest="encoding", default=None)
+        cue_parser.add_argument(
+            "--cue-overwrite", dest="overwrite", action="store_true"
+        )
+        cue_parser.add_argument("--cue-dry-run", dest="dry_run", action="store_true")
+        cue_parser.add_argument(
+            "--no-recursive", dest="recursive", action="store_false"
+        )
+        cue_parser.add_argument("--json", dest="as_json", action="store_true")
+        cue_args, _ = cue_parser.parse_known_args(sys.argv[1:])
+
+        from .tools.cue_split_cli import run_async as run_cue_split_async
+
+        sys.exit(
+            await run_cue_split_async(
+                cue_args.path,
+                output_dir=cue_args.output_dir,
+                fmt=cue_args.fmt,
+                encoding=cue_args.encoding,
+                overwrite=cue_args.overwrite,
+                dry_run=cue_args.dry_run,
+                recursive=cue_args.recursive,
+                as_json=cue_args.as_json,
+            )
+        )
 
     if _argv_has("--dedup-restore"):
         restore_parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
@@ -2782,7 +3032,11 @@ async def amain() -> None:
             cli_profile_defaults = await _load_profile_into_defaults(sys.argv[idx + 1])
 
     file_cfg = load_config()
-    merged_defaults = {**file_cfg, **cli_profile_defaults}
+    # MORNYE_<SETTING> environment variables (core/env_settings.py): above
+    # the config file, below --profile and the flags themselves.
+    from .core.env_settings import env_defaults
+
+    merged_defaults = {**file_cfg, **env_defaults(), **cli_profile_defaults}
 
     args = parse_args(profile_defaults=merged_defaults)
     if args.smb_destination:
@@ -2801,6 +3055,7 @@ async def amain() -> None:
                     smb_profile.id,
                     getpass("Destination password (session-only): "),
                 )
+    output_dir: str | None
     if args.smb_destination and args.url and not args.output_dir:
         from .core.paths import default_download_dir
 
@@ -2877,6 +3132,13 @@ async def amain() -> None:
         "qobuz_local_api_url",
     )
     tidal_custom_api = args.tidal_custom_api or merged_defaults.get("tidal_custom_api")
+    if args.qobuz_api_key:
+        from .extensions.provider import set_setting_override
+
+        set_setting_override("qobuz-web", "customEndpointApiKey", args.qobuz_api_key)
+    extension_quality = _parse_ext_quality(args.ext_quality) or dict(
+        merged_defaults.get("extension_quality") or {}
+    )
     timeout_s = (
         args.timeout_s
         if args.timeout_s is not None
@@ -2888,6 +3150,7 @@ async def amain() -> None:
         else merged_defaults.get("track_max_retries", 0)
     )
 
+    output_dir = output_dir or default_download_dir()
     log_level = _resolve_log_level(args.verbose, args.log_level, args.profile_log_level)
     log_format = (
         "%(levelname)s:%(name)s: %(message)s"
@@ -2910,6 +3173,11 @@ async def amain() -> None:
             use_artist_subfolders=args.use_artist_subfolders,
             use_album_subfolders=args.use_album_subfolders,
             create_playlist_subfolders=args.create_playlist_subfolders,
+            library_scan_dirs=library_scan_dirs_from(
+                args.library_scan_dirs
+                if args.library_scan_dirs is not None
+                else merged_defaults.get("library_scan_dirs")
+            ),
             loop=args.loop,
             quality=quality,
             first_artist_only=args.first_artist_only,
@@ -2947,6 +3215,8 @@ async def amain() -> None:
             transcode_to=args.transcode_to,
             transcode_bitrate=args.transcode_bitrate,
             transcode_keep_original=args.transcode_keep_original,
+            transcode_max_sample_rate=args.transcode_max_sample_rate or 0,
+            transcode_max_bit_depth=args.transcode_max_bit_depth or 0,
             playlist_urls=playlist_urls,
             csv_path=args.csv_path,
             csv_min_score=(
@@ -2957,13 +3227,16 @@ async def amain() -> None:
             csv_unresolved=args.csv_unresolved,
             m3u_format=args.m3u_format,
             max_concurrent_downloads=args.max_concurrent,
+            extension_quality=extension_quality,
             verify_hires=args.verify_hires,
             redownload_fake_hires=args.redownload_fake_hires,
-            notify=args.notify,
+            # Each --notify* flag falls back to its MORNYE_NOTIFY* variable,
+            # so a container is configured the same way as a command line.
+            notify=resolve_notify_kind(args.notify) or None,
             notify_url=args.notify_url,
             notify_token=args.notify_token,
-            notify_chat_id=args.notify_chat_id,
-            notify_on=args.notify_on,
+            notify_chat_id=resolve_notify_chat_id(args.notify_chat_id),
+            notify_on=resolve_notify_on(args.notify_on),
             smb_destination_id=args.smb_destination,
         )
 
@@ -2998,14 +3271,15 @@ async def amain() -> None:
                 "transcode_to": args.transcode_to,
                 "transcode_bitrate": args.transcode_bitrate,
                 "transcode_keep_original": args.transcode_keep_original,
+                "transcode_max_sample_rate": args.transcode_max_sample_rate or 0,
+                "transcode_max_bit_depth": args.transcode_max_bit_depth or 0,
                 "m3u_format": args.m3u_format,
                 "track_max_retries": track_max_retries,
                 "post_download_action": args.post_action,
                 "post_download_command": args.post_command,
                 "resume": args.resume,
                 "post_download_hooks": args.post_hooks or [],
-                "qobuz_local_api_url": qobuz_local_api_url,
-                "tidal_custom_api": tidal_custom_api,
+                "extension_quality": extension_quality,
                 "timeout_s": timeout_s,
                 "loop": args.loop,
                 "watch": args.watch,

@@ -20,7 +20,7 @@ import shutil
 import sys
 import time
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
@@ -35,20 +35,30 @@ from ..core.console import (
     print_track_done,
     print_track_header,
     print_track_skipped,
+    print_quality_fallback,
 )
 from ..core.animated_artwork import (
     artwork_api_url,
     animated_artworks_enabled_by_default,
 )
 from ..core.errors import ErrorKind, MornyeError
-from ..core.hooks import load_hooks, run_hooks
+from ..core.hooks import Hook, load_hooks, run_hooks
 from ..core.http import AsyncHttpClient
 from ..core.isrc_helper import IsrcHelper
-from ..core.models import DownloadResult, TrackMetadata, build_filename, sanitize
+from ..core.models import (
+    DownloadResult,
+    TrackMetadata,
+    build_filename,
+    fit_name_bytes,
+    safe_dir_name,
+    sanitize,
+)
 from ..core.playlist_sync import (
+    M3U_FORMATS,
     AudioIndex,
     PlaylistSource,
     SyncPlan,
+    append_m3u,
     build_plan,
     entry_for,
     find_existing_track,
@@ -66,7 +76,11 @@ from ..core.progress import (
     safe_tqdm_write,
     uninstall_console_interception,
 )
-from ..core.quality import normalize_quality, quality_for_provider
+from ..core.quality import (
+    normalize_quality,
+    quality_fallback_chain,
+    quality_for_provider,
+)
 from ..core.recording_guard import wrong_recording_reason_async
 from ..core.transcode import (
     DEFAULT_MP3_BITRATE,
@@ -97,6 +111,56 @@ async def _call_metadata_get_url(client, url: str, **kwargs):
     return await asyncio.to_thread(fn, url, **kwargs)
 
 
+def _provider_quality(provider: Any, opts: Any) -> str:
+    """The quality a provider is asked for.
+
+    A JS extension picks from its own manifest ``qualityOptions``
+    (``JSExtensionProvider.select_quality``), so it gets the canonical tier
+    and keeps everything it says — Atmos included. A Python extension keeps
+    its native token from ``quality_for_provider``.
+    """
+    canonical = normalize_quality(opts.quality)
+    if hasattr(provider, "select_quality"):
+        return canonical
+    return quality_for_provider(provider.name, canonical)
+
+
+def _quality_for_provider_tier(
+    provider: Any,
+    opts: Any,
+    tier: str,
+    *,
+    use_extension_override: bool,
+) -> str:
+    """Translate a canonical fallback tier into the provider's quality token."""
+    if hasattr(provider, "select_quality"):
+        override = (
+            _extension_quality_override(provider, opts)
+            if use_extension_override
+            else None
+        )
+        return provider.select_quality(tier, override)
+    return quality_for_provider(provider.name, tier)
+
+
+def _extension_quality_override(provider: Any, opts: Any) -> str | None:
+    """The user's per-service quality for a JS provider, if any."""
+    choices = getattr(opts, "extension_quality", None) or {}
+    if not choices or not hasattr(provider, "select_quality"):
+        return None
+    from ..extensions.catalog import canonical_service_name
+
+    ext_name = str(getattr(provider, "name", "")).removeprefix("ext:")
+    for key in (ext_name, canonical_service_name(ext_name)):
+        if key and choices.get(key):
+            return str(choices[key])
+    return None
+
+
+def _is_http_502(error: str | None) -> bool:
+    return bool(re.search(r"(?<!\d)502(?!\d)", str(error or "")))
+
+
 def _adapt_js_metadata_response(response):
     if isinstance(response, (tuple, list)):
         return response
@@ -124,6 +188,11 @@ class DownloadOptions:
     artist_separator: str | None = None
     include_featuring: bool = True
     quality: str = "LOSSLESS"
+    # Per-service (or per-extension) quality picked from the extension's own
+    # manifest ``qualityOptions``, e.g. {"amazon": "ac4", "tidal": "LOSSLESS"}.
+    # Overrides the global tier for that service's JS extension only; an id
+    # the extension does not declare is ignored.
+    extension_quality: dict[str, str] = field(default_factory=dict)
     allow_fallback: bool = True
     inter_track_delay_s: float = 1.0
     is_album: bool = False
@@ -191,6 +260,11 @@ class DownloadOptions:
     transcode_to: str | None = None
     transcode_bitrate: str = DEFAULT_MP3_BITRATE
     transcode_keep_original: bool = False
+    # Caps for the converted file (0 = none): a source above them is brought
+    # down — sample rate within its 44.1k/48k family, bit depth with
+    # dither — even when it is already in the target format.
+    transcode_max_sample_rate: int = 0
+    transcode_max_bit_depth: int = 0
 
     track_max_retries: int = 0
     post_download_action: str = "none"
@@ -216,7 +290,7 @@ class DownloadOptions:
     # the DownloadResult and TrackMetadata as typed objects. The safe,
     # structured counterpart to post_download_action="command" — see
     # core/hooks.py for why a shell string is a poor interface for this.
-    post_download_hooks: list[str] = field(default_factory=list)
+    post_download_hooks: Sequence[str | Hook] = field(default_factory=list)
 
     # Optional post-download QA check: flags files that declare a high
     # sample rate but whose actual spectral content stops at, or just
@@ -238,6 +312,25 @@ class DownloadOptions:
     # (-q HI_RES / HI_RES_LOSSLESS): asking for LOSSLESS and getting
     # standard-definition audio is not a fake, it is the request.
     redownload_fake_hires: bool = False
+
+    # Playlist file written next to a playlist download ("m3u8", "m3u", or
+    # "none"). A whole-playlist run rewrites it in playlist order; a run of
+    # loose tracks that belong to a playlist folder (a followed playlist's
+    # new tracks, see `library_dir`) appends to it. Issue #267.
+    m3u_format: str = "m3u8"
+
+    # The library root when `output_dir` is one playlist's subfolder inside
+    # it. Loose tracks are then looked up across the whole library first: a
+    # track another playlist already downloaded is linked from this one's
+    # M3U instead of being downloaded a second time (issue #267).
+    library_dir: str | None = None
+
+    # Folders that already hold music from elsewhere (an older library,
+    # another downloader's output). Playlists and loose tracks are looked up
+    # in them too: a track found there is not downloaded again, and a
+    # playlist's M3U links to it where it is (issue #272). Albums are not —
+    # a release folder with holes in it is not what anyone asked for.
+    library_scan_dirs: list[str] = field(default_factory=list)
     save_animated_artwork: bool = field(
         default_factory=animated_artworks_enabled_by_default,
     )
@@ -249,6 +342,16 @@ class DownloadOptions:
         # through a download batch.
         self.transcode_to = normalize_transcode_format(self.transcode_to)
         self.transcode_bitrate = normalize_bitrate(self.transcode_bitrate)
+        self.transcode_max_sample_rate = max(
+            0, int(self.transcode_max_sample_rate or 0)
+        )
+        self.transcode_max_bit_depth = max(0, int(self.transcode_max_bit_depth or 0))
+        if self.transcode_max_bit_depth and self.transcode_max_bit_depth not in (
+            16,
+            24,
+        ):
+            msg = "transcode_max_bit_depth must be 16 or 24"
+            raise ValueError(msg)
         # Replacing a fake Hi-Res file means first knowing it is one, so
         # asking for the replacement is asking for the check. Resolved here
         # rather than at each entry point (CLI, profile, TUI, API) so no
@@ -480,6 +583,67 @@ def _schedule_hires_check(opts: DownloadOptions, result: DownloadResult) -> None
 
     _hires_check_tasks.add(task)
     task.add_done_callback(_hires_check_tasks.discard)
+
+
+class _TransferActivity:
+    """Wraps a provider progress callback and remembers when bytes last moved.
+
+    `timeout_s` used to be a wall-clock limit on the whole provider attempt,
+    transfer included: a large Hi-Res file on a slow line was cancelled while
+    data was still arriving, and the fallback then started the next provider
+    from zero. This lets `_await_with_stall_timeout` tell a stalled attempt
+    from one that is merely slow. Called from the event loop or from the JS
+    runtime's reader thread; a float assignment is safe from either.
+    """
+
+    def __init__(self, cb: Any) -> None:
+        self._cb = cb
+        self._last_bytes = -1
+        self.last_activity: float | None = None
+
+    def __call__(self, written: int, total: int) -> Any:
+        try:
+            current = int(written or 0)
+        except (TypeError, ValueError):
+            current = 0
+        if current != self._last_bytes:
+            self._last_bytes = current
+            self.last_activity = time.monotonic()
+        return self._cb(written, total)
+
+
+async def _await_with_stall_timeout(
+    awaitable: Any,
+    timeout_s: float,
+    activity: _TransferActivity | None,
+    *,
+    poll_s: float = 0.5,
+) -> Any:
+    """Awaits a provider attempt, bounding stalls rather than total time.
+
+    Until the first byte arrives the attempt has `timeout_s` to resolve its
+    stream (ticket, manifest, signed URL). Once data is flowing, it is
+    cancelled only after `timeout_s` with no progress at all. Raises
+    `asyncio.TimeoutError` like `asyncio.wait_for`, so callers keep their
+    existing handling.
+    """
+    task = asyncio.ensure_future(awaitable)
+    started = time.monotonic()
+    try:
+        while True:
+            done, _ = await asyncio.wait({task}, timeout=min(poll_s, timeout_s))
+            if done:
+                return task.result()
+            last = activity.last_activity if activity is not None else None
+            reference = started if last is None else max(last, started)
+            if time.monotonic() - reference >= timeout_s:
+                task.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await task
+                raise asyncio.TimeoutError
+    except asyncio.CancelledError:
+        task.cancel()
+        raise
 
 
 async def _await_pending_hires_checks(timeout_s: float = 30.0) -> None:
@@ -734,7 +898,7 @@ async def _write_animated_artwork_sidecar_async(
 
     audio = Path(result.file_path)
     artist = metadata.first_artist if opts.first_artist_only else metadata.artists
-    stem = f"{sanitize(artist)} - {sanitize(metadata.title)}"
+    stem = fit_name_bytes(f"{sanitize(artist)} - {sanitize(metadata.title)}")
 
     def _destinations(suffix: str) -> list[Path]:
         out: list[Path] = []
@@ -1051,8 +1215,10 @@ async def _download_one_pass_async(
                 metadata.artists,
                 metadata.title,
             )
-            cb = ProgressCallback(item_id=metadata.id, track_name=metadata.title)
-            provider.set_progress_callback(cb)
+            transfer_activity = _TransferActivity(
+                ProgressCallback(item_id=metadata.id, track_name=metadata.title),
+            )
+            provider.set_progress_callback(transfer_activity)
             # Per-provider, not per-track: `started_at` above covers the whole
             # track including every provider that failed before this one, and
             # attributing that to whichever provider happened to succeed last
@@ -1065,11 +1231,13 @@ async def _download_one_pass_async(
                 with contextlib.suppress(Exception):
                     provider.set_stop_event_async(stop_event)
 
+            stop_after_atmos_error = False
             try:
                 # The timeout applies to each provider attempt. A JS provider
                 # may spend time obtaining a ticket before the audio transfer
                 # starts, and that startup time must not consume another
-                # provider's timeout budget.
+                # provider's timeout budget. Once bytes flow it bounds stalls,
+                # not total duration — see _await_with_stall_timeout.
 
                 # Check if provider supports artist_separator parameter
                 download_kwargs = {
@@ -1090,16 +1258,16 @@ async def _download_one_pass_async(
                     "enrich_metadata": opts.enrich_metadata,
                     "enrich_providers": opts.enrich_providers,
                     "is_album": is_album,
-                    "quality": quality_for_provider(
-                        provider.name,
-                        normalize_quality(opts.quality),
-                    ),
+                    "quality": _provider_quality(provider, opts),
                     "qobuz_token": opts.qobuz_token,
                     # Lets a provider skip work the transcode step would
                     # only undo — see provider._m4a_is_the_final_container.
                     # Ignored by providers that do not take it.
                     "transcode_to": opts.transcode_to,
                 }
+                override = _extension_quality_override(provider, opts)
+                if override:
+                    download_kwargs["extension_quality"] = override
 
                 # Use signature inspection to check if artist_separator is supported
                 try:
@@ -1120,12 +1288,107 @@ async def _download_one_pass_async(
                 )
 
                 if opts.timeout_s:
-                    result = await asyncio.wait_for(
+                    result = await _await_with_stall_timeout(
                         download_task,
-                        timeout=opts.timeout_s,
+                        opts.timeout_s,
+                        transfer_activity,
                     )
                 else:
                     result = await download_task
+
+                if (
+                    normalize_quality(opts.quality) == "DOLBY_ATMOS"
+                    and not result.success
+                    and _is_http_502(result.error)
+                ):
+                    if not opts.allow_fallback:
+                        stop_after_atmos_error = True
+                        result = DownloadResult.fail(
+                            provider.name,
+                            "Dolby Atmos is unavailable (HTTP 502 Bad Gateway)",
+                        )
+                    else:
+                        attempted_qualities = {
+                            _quality_for_provider_tier(
+                                provider,
+                                opts,
+                                "DOLBY_ATMOS",
+                                use_extension_override=True,
+                            )
+                        }
+                        current_tier = "DOLBY_ATMOS"
+                        for fallback_tier in quality_fallback_chain(opts.quality)[1:]:
+                            fallback_quality = _quality_for_provider_tier(
+                                provider,
+                                opts,
+                                fallback_tier,
+                                use_extension_override=False,
+                            )
+                            if fallback_quality in attempted_qualities:
+                                continue
+                            attempted_qualities.add(fallback_quality)
+                            print_quality_fallback(
+                                provider.name,
+                                current_tier,
+                                fallback_tier,
+                            )
+                            fallback_kwargs = dict(download_kwargs)
+                            fallback_kwargs["quality"] = (
+                                fallback_tier
+                                if hasattr(provider, "select_quality")
+                                else fallback_quality
+                            )
+                            fallback_kwargs.pop("extension_quality", None)
+                            try:
+                                fallback_task = provider.download_track_async(
+                                    metadata,
+                                    output_dir,
+                                    **fallback_kwargs,
+                                )
+                                if opts.timeout_s:
+                                    transfer_activity.last_activity = None
+                                    result = await _await_with_stall_timeout(
+                                        fallback_task,
+                                        opts.timeout_s,
+                                        transfer_activity,
+                                    )
+                                else:
+                                    result = await fallback_task
+                            except asyncio.CancelledError:
+                                raise
+                            except asyncio.TimeoutError:
+                                wait_for_idle = getattr(
+                                    provider,
+                                    "wait_for_idle_async",
+                                    None,
+                                )
+                                if callable(wait_for_idle):
+                                    await wait_for_idle(5.0)
+                                logger.warning(
+                                    "[downloader] provider '%s' timed out at "
+                                    "fallback quality %s for track '%s'",
+                                    provider.name,
+                                    fallback_tier,
+                                    metadata.title,
+                                )
+                                result = DownloadResult.fail(
+                                    provider.name,
+                                    f"Provider timed out after {opts.timeout_s}s",
+                                )
+                            except Exception as exc:
+                                logger.warning(
+                                    "[%s] fallback quality %s raised: %s",
+                                    provider.name,
+                                    fallback_tier,
+                                    exc,
+                                )
+                                result = DownloadResult.fail(
+                                    provider.name,
+                                    str(exc) or type(exc).__name__,
+                                )
+                            if result.success:
+                                break
+                            current_tier = fallback_tier
 
             except asyncio.CancelledError:
                 # The only thing that ever raises this event. It is handed to
@@ -1260,6 +1523,8 @@ async def _download_one_pass_async(
                 file=sys.stderr,
             )
             logger.debug("[%s] ✗ %s", provider.name, result.error)
+            if stop_after_atmos_error:
+                return result
 
     attempts_str = f"{opts.track_max_retries + 1} attempt(s)"
     summary = "; ".join(f"{k}: {v}" for k, v in errors.items())
@@ -1386,6 +1651,78 @@ async def _replace_fake_hires_async(
     return retry
 
 
+def _installed_manifest(ext_name: str) -> dict:
+    try:
+        from ..extensions.manager import ExtensionManager
+
+        ext = ExtensionManager(auto_install_downloads=False).get_installed(ext_name)
+    except Exception as exc:
+        logger.debug("[downloader] could not read extension %s: %s", ext_name, exc)
+        return {}
+    manifest = getattr(ext, "manifest", None) if ext is not None else None
+    return manifest if isinstance(manifest, dict) else {}
+
+
+def _own_source_extension_for(url: str) -> str | None:
+    """The extension that reads a link no built-in client knows.
+
+    Only for links outside Spotify, Apple Music and Tidal — those have
+    clients of their own and merge with their extension elsewhere
+    (core/metadata_fallback.get_url_with_fallback).
+    """
+    from ..core.metadata_fallback import fallback_extension_for, native_service_for
+
+    if native_service_for(url) is not None:
+        return None
+    if url_host_matches(
+        url,
+        "soundcloud.com",
+        "youtube.com",
+        "youtu.be",
+        "pandora.com",
+        "pandora.app.link",
+    ):
+        return None
+    try:
+        return fallback_extension_for(url)
+    except Exception as exc:
+        logger.debug("[downloader] no extension for %s: %s", url, exc)
+        return None
+
+
+def _honour_source_extension(
+    metadata: TrackMetadata,
+    providers: list[BaseProvider],
+    opts: DownloadOptions,
+) -> tuple[list[BaseProvider], DownloadOptions]:
+    """What the manifest of the extension a track came from asks of its download.
+
+    ``skipBuiltInFallback``: the track is downloaded by that extension alone,
+    never looked up on the other services — a song from the user's own
+    Jellyfin library must come from that library, and when the server is
+    down the right answer is a failure, not a near match from Tidal.
+    ``skipMetadataEnrichment``: its tags are the source's own and are not
+    "improved" from Deezer, Apple or Qobuz.
+    """
+    source = str((metadata.extra_info or {}).get("source_extension") or "").strip()
+    if not source:
+        return providers, opts
+    manifest = _installed_manifest(source)
+    if manifest.get("skipMetadataEnrichment") is True and opts.enrich_metadata:
+        opts = replace(opts, enrich_metadata=False)
+    if manifest.get("skipBuiltInFallback") is True:
+        own_name = f"ext:{source}"
+        own = [p for p in providers if getattr(p, "name", "") == own_name]
+        if not own:
+            try:
+                own = list(_build_providers_for_name(own_name, opts))
+            except Exception as exc:
+                logger.debug("[downloader] could not build %s: %s", own_name, exc)
+                own = []
+        providers = own
+    return providers, opts
+
+
 async def download_one_async(
     metadata: TrackMetadata,
     output_dir: str,
@@ -1403,6 +1740,8 @@ async def download_one_async(
     -download hooks, the playlist writer and the run summary all see) is
     the file the user actually ends up with.
     """
+    providers, opts = _honour_source_extension(metadata, providers, opts)
+
     # Taken before any provider runs, so the replacement pass can be given
     # the request rather than the rejected download's version of it.
     snapshot = metadata.model_copy(deep=True)
@@ -1557,6 +1896,7 @@ class LegacyDownloadWorker:
         self._completed: dict[str, str] = {}
         self._results: dict[str, DownloadResult] = {}
         self._providers: list[BaseProvider] = self._build_providers()
+        self._base_out: str | None = None
 
     @property
     def completed_paths(self) -> dict[str, str]:
@@ -1572,6 +1912,11 @@ class LegacyDownloadWorker:
     def results(self) -> dict[str, DownloadResult]:
         """Return the typed result for every track processed by this worker."""
         return dict(self._results)
+
+    @property
+    def output_dir(self) -> str | None:
+        """The folder this run wrote into (the playlist subfolder, if any)."""
+        return self._base_out
 
     def _build_providers(self) -> list[BaseProvider]:
         result = []
@@ -1614,6 +1959,7 @@ class LegacyDownloadWorker:
 
             # Native async folder I/O delegation
             base_out = await self._resolve_output_dir_async()
+            self._base_out = base_out
 
             print_run_header(
                 total,
@@ -1766,8 +2112,7 @@ class LegacyDownloadWorker:
                 and self._collection_name
                 and not self._opts.use_album_subfolders
             ):
-                safe_name = re.sub(r'[<>:"/\\|?*]', "_", self._collection_name.strip())
-                out = os.path.join(out, safe_name)
+                out = os.path.join(out, safe_dir_name(self._collection_name))
 
             os.makedirs(out, exist_ok=True)
             return out
@@ -1780,11 +2125,9 @@ class LegacyDownloadWorker:
         def _do_track_dir():
             out = base
             if self._opts.use_artist_subfolders:
-                folder = re.sub(r'[<>:"/\\|?*]', "_", track.first_artist)
-                out = os.path.join(out, folder)
+                out = os.path.join(out, safe_dir_name(track.first_artist))
             if self._opts.use_album_subfolders:
-                folder = re.sub(r'[<>:"/\\|?*]', "_", track.album)
-                out = os.path.join(out, folder)
+                out = os.path.join(out, safe_dir_name(track.album))
             os.makedirs(out, exist_ok=True)
             return out
 
@@ -1800,6 +2143,53 @@ class LegacyDownloadWorker:
 # Public compatibility name. Batch orchestration lives in the application
 # worker; this wrapper remains only for legacy imports and option wiring.
 DownloadWorker = LegacyDownloadWorker
+
+
+async def _match_in_libraries_async(
+    dirs: list[str],
+    tracks: list[TrackMetadata],
+    opts: DownloadOptions,
+    *,
+    exclude: set[str] | None = None,
+) -> dict[str, Path]:
+    """Track id → file already present in one of `dirs`.
+
+    `tracks` is the whole run, in order, so filename stems are numbered as
+    the run numbers them; ids in `exclude` are not looked up. Earlier
+    folders win: a track found in the first is not looked up in the next. A folder that does not exist (an unmounted share, a typo) is
+    skipped with a warning rather than failing the run — the cost is a
+    download that could have been avoided, never a missing one.
+    """
+    matches: dict[str, Path] = {}
+    skip = exclude or set()
+    seen: set[str] = set()
+    for raw in dirs:
+        if not raw:
+            continue
+        folder = os.path.abspath(os.path.expanduser(str(raw)))
+        key = os.path.normcase(folder)
+        if key in seen:
+            continue
+        seen.add(key)
+        if not await asyncio.to_thread(os.path.isdir, folder):
+            logger.warning("[library] Not a folder, skipped: %s", folder)
+            continue
+        wanted = {t.id for t in tracks if t.id} - skip - matches.keys()
+        if not wanted:
+            break
+        index = await asyncio.to_thread(index_audio_files, folder)
+        for position, track in enumerate(tracks, 1):
+            if track.id not in wanted:
+                continue
+            existing = find_existing_track(
+                index,
+                track,
+                track_stem(track, opts, position),
+                opts.transcode_to,
+            )
+            if existing is not None:
+                matches[track.id] = existing
+    return matches
 
 
 # ---------------------------------------------------------------------------
@@ -1894,15 +2284,40 @@ class MornyeDownloader:
             return
 
         pending = await self._resolve_isrc_bulk_async(tracks)
+        existing_paths = await self._library_matches_async(pending)
+        playlist_file = "append" if self._opts.library_dir else None
         try:
             while True:
-                failed = await self._run_worker_async(pending, "", {}, False, False)
+                failed = await self._run_worker_async(
+                    pending,
+                    "",
+                    {},
+                    False,
+                    False,
+                    existing_paths=existing_paths,
+                    playlist_file=playlist_file,
+                )
                 if not loop_minutes or loop_minutes <= 0 or not failed:
                     break
                 await asyncio.sleep(loop_minutes * 60)
                 pending = failed
         finally:
             await _close_shared_browser_sessions()
+
+    async def _library_matches_async(
+        self, tracks: list[TrackMetadata]
+    ) -> dict[str, Path]:
+        """Tracks already in `opts.library_dir` or a scanned library, by id.
+
+        `library_dir` is only set when `output_dir` is one playlist's folder
+        inside a bigger library: a followed playlist's new tracks are looked
+        up across every playlist folder, so one that another playlist already
+        has is linked from the M3U instead of downloaded twice (issue #267).
+        `library_scan_dirs` are the user's other music folders (issue #272).
+        """
+        dirs = [self._opts.library_dir] if self._opts.library_dir else []
+        dirs += list(self._opts.library_scan_dirs or [])
+        return await _match_in_libraries_async(dirs, tracks, self._opts)
 
     async def _resolve_track_list_async(
         self,
@@ -2363,10 +2778,28 @@ class MornyeDownloader:
         )
 
         catalogue = parse_catalogue_url(url)
+        own_source = None if catalogue else _own_source_extension_for(url)
+        own_meta: dict = {}
 
         try:
             client: Any
-            if catalogue:
+            if own_source:
+                from ..core.metadata_fallback import ExtensionUrlClient
+
+                # A link to a source no built-in client reads — a Jellyfin
+                # server's `…/web/#/details?id=…` — that an installed
+                # extension's urlHandler claims. Asking the Spotify client
+                # first, as the last branch does, could only fail.
+                (
+                    collection_name,
+                    tracks,
+                    *own_rest,
+                ) = await ExtensionUrlClient(
+                    own_source, own_source
+                ).get_url_async(url)
+                if len(own_rest) > 1 and isinstance(own_rest[1], dict):
+                    own_meta = own_rest[1]
+            elif catalogue:
                 client = ExtensionMetadataClient.for_url(url)
                 (
                     collection_name,
@@ -2376,15 +2809,19 @@ class MornyeDownloader:
                     url, include_featuring=self._opts.include_featuring
                 )
             elif is_tidal:
+                from ..core.metadata_fallback import get_url_with_fallback
                 from ..core.tidal_metadata import TidalMetadataClient
 
-                client = TidalMetadataClient()
+                # Built-in client and the tidal-web extension, merged into
+                # the most complete answer (core/metadata_merge.py).
                 (
                     collection_name,
                     tracks,
                     *collection_cover,
-                ) = await _call_metadata_get_url(
-                    client, url, include_featuring=self._opts.include_featuring
+                ) = await get_url_with_fallback(
+                    url,
+                    TidalMetadataClient,
+                    include_featuring=self._opts.include_featuring,
                 )
             elif is_apple:
                 from ..core.apple_music_metadata import AppleMusicMetadataClient
@@ -2451,7 +2888,9 @@ class MornyeDownloader:
         if not tracks:
             return collection_name, [], {}
 
-        if catalogue:
+        if own_source:
+            info = {"type": str(own_meta.get("link_type") or "track"), "id": url}
+        elif catalogue:
             info = {"type": catalogue.kind, "id": catalogue.item_id}
         elif is_tidal:
             info = parse_tidal_url(url)
@@ -2503,8 +2942,11 @@ class MornyeDownloader:
     ) -> list[TrackMetadata]:
         missing = [t for t in tracks if not t.isrc]
 
+        from ..extensions.catalog import canonical_service_name
+
         only_youtube = (
-            len(self._opts.services) == 1 and self._opts.services[0] == "youtube"
+            len(self._opts.services) == 1
+            and canonical_service_name(self._opts.services[0]) == "youtube"
         )
 
         if only_youtube:
@@ -2778,7 +3220,14 @@ class MornyeDownloader:
         is_playlist: bool,
         opts: DownloadOptions | None = None,
         existing_paths: dict[str, Path] | None = None,
+        playlist_file: str | None = None,
     ) -> list[TrackMetadata]:
+        """Runs one worker over `tracks`.
+
+        `playlist_file` is "rewrite" for a whole playlist (its M3U is written
+        afresh in playlist order) or "append" for loose tracks that belong to
+        a playlist folder (they are added to the M3U already there).
+        """
         effective = opts if opts is not None else self._opts
         updated_tracks = await self._register_queue_async(tracks)
 
@@ -2793,8 +3242,60 @@ class MornyeDownloader:
 
         failed_tuples = await worker.run_async()
         self._last_results = worker.results
+        if playlist_file is not None:
+            await self._write_run_playlist_file_async(
+                effective,
+                playlist_file,
+                collection_name,
+                updated_tracks,
+                worker,
+            )
         failed_ids = {f[0] for f in failed_tuples}
         return [t for t in updated_tracks if t.id in failed_ids]
+
+    @staticmethod
+    async def _write_run_playlist_file_async(
+        opts: DownloadOptions,
+        mode: str,
+        collection_name: str,
+        tracks: list[TrackMetadata],
+        worker: LegacyDownloadWorker,
+    ) -> None:
+        """Writes the M3U for a playlist run. Never fails the download.
+
+        Paths are relative to the playlist file, so a track that is already
+        in another playlist's folder is listed as ``../Other/Track.flac``
+        rather than downloaded again (issue #267).
+        """
+        fmt = (opts.m3u_format or "").lower()
+        base_out = worker.output_dir
+        if fmt not in M3U_FORMATS or opts.output_path or not base_out:
+            return
+        completed = worker.completed_paths
+        entries = [
+            entry_for(track, Path(completed[track.id]))
+            for track in tracks
+            if completed.get(track.id)
+        ]
+        if not entries and mode != "rewrite":
+            return
+        name = collection_name.strip() or Path(base_out).name
+        safe_name = re.sub(r'[<>:"/\\|?*]', "_", name).strip() or "playlist"
+        target = Path(base_out) / f"{safe_name}.{fmt}"
+        try:
+            if mode == "append":
+                existing = ""
+                if await asyncio.to_thread(target.is_file):
+                    existing = await asyncio.to_thread(
+                        target.read_text, encoding="utf-8"
+                    )
+                content = append_m3u(existing, entries, target)
+            else:
+                content = render_m3u(entries, target)
+            if await write_if_changed_async(target, content):
+                logger.info("[m3u] Wrote %d track(s) to %s", len(entries), target)
+        except (OSError, UnicodeDecodeError) as exc:
+            logger.warning("[m3u] Could not write %s: %s", target, exc)
 
     async def _run_once_async(
         self,
@@ -2875,6 +3376,18 @@ class MornyeDownloader:
                 resolved = await self._resolve_isrc_bulk_async(pending_isrc)
                 resolved_by_id = {track.id: track for track in resolved}
                 tracks = [resolved_by_id.get(track.id, track) for track in tracks]
+                # Then the user's other music folders (issue #272), for the
+                # tracks the output folder does not already have — after the
+                # ISRC lookup, since a file named some other way is most
+                # reliably recognised by the ISRC in its tags.
+                existing_paths.update(
+                    await _match_in_libraries_async(
+                        list(effective_opts.library_scan_dirs or []),
+                        tracks,
+                        effective_opts,
+                        exclude=set(existing_paths),
+                    )
+                )
             else:
                 tracks = await self._resolve_isrc_bulk_async(tracks)
 
@@ -2888,6 +3401,7 @@ class MornyeDownloader:
             is_playlist,
             opts=effective_opts,
             existing_paths=existing_paths,
+            playlist_file="rewrite" if is_playlist else None,
         )
 
     @staticmethod

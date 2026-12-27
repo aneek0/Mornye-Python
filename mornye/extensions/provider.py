@@ -24,6 +24,7 @@ import contextlib
 import logging
 import queue
 import re
+import shutil
 import threading
 import time
 from collections.abc import Callable
@@ -37,10 +38,14 @@ from mornye.core.errors import ErrorKind, MornyeError
 from mornye.core.models import DownloadResult, TrackMetadata
 from mornye.core.output_lock import output_path_lock
 from mornye.core.link_resolver import LinkResolver
+from mornye.core.loop_runner import spawn
 from mornye.core.text_match import track_identity_mismatch
 from mornye.core.signed_session_mobile import SignedSessionClient
 
 from .manager import ExtensionManager, InstalledExtension
+from . import local_network
+from .sandbox import network_grants
+from .storage import ExtensionStorage
 from .runtime import ExtensionRuntimeError, JSRuntime
 from .runtime_features import signed_fetch, signed_session_client
 
@@ -54,6 +59,48 @@ def _human_bytes(size: float) -> str:
             return f"{value:.0f} {unit}" if unit == "B" else f"{value:.1f} {unit}"
         value /= 1024
     return f"{value:.1f} GB"
+
+
+#: Setting values applied on top of what is saved for an extension, for
+#: the running process only. Filled from the legacy ``--tidal-api`` /
+#: ``--qobuz-local-api`` options by ``apply_legacy_endpoint_options``.
+_SETTING_OVERRIDES: dict[str, dict[str, Any]] = {}
+
+#: Legacy download option -> (extension, setting) it now stands for.
+LEGACY_ENDPOINT_SETTINGS: dict[str, tuple[str, str]] = {
+    "tidal_custom_api": ("tidal-web", "customEndpoint"),
+    "qobuz_local_api_url": ("qobuz-web", "customEndpoint"),
+}
+
+
+def set_setting_override(ext_name: str, key: str, value: Any) -> None:
+    """Override one setting of ``ext_name`` for this process; ``None`` or an
+    empty string removes the override."""
+    overrides = _SETTING_OVERRIDES.setdefault(ext_name, {})
+    if value is None or (isinstance(value, str) and not value.strip()):
+        overrides.pop(key, None)
+    else:
+        overrides[key] = value.strip() if isinstance(value, str) else value
+
+
+def apply_legacy_endpoint_options(options: object) -> None:
+    """Point tidal-web / qobuz-web at the endpoints in the legacy options.
+
+    ``tidal_custom_api`` and ``qobuz_local_api_url`` used to configure
+    built-in providers. They now set the extensions' ``customEndpoint``
+    setting for this process, without touching the saved settings; an
+    empty value removes the override again.
+    """
+    for attr, (ext_name, key) in LEGACY_ENDPOINT_SETTINGS.items():
+        set_setting_override(ext_name, key, str(getattr(options, attr, None) or ""))
+
+
+def _concatenate_files(parts: list[Any], destination: Path) -> None:
+    """Appends `parts` in order into `destination`, one buffer at a time."""
+    with open(destination, "wb") as out_f:
+        for part in parts:
+            with open(part, "rb") as part_f:
+                shutil.copyfileobj(part_f, out_f, 1024 * 1024)
 
 
 class _TransferProgress:
@@ -146,12 +193,17 @@ class JSExtensionProvider(BaseProvider):
             self._settings.update(settings)
         disk_settings = self._mgr.load_settings(ext_id)
         self._settings.update(disk_settings)
+        self._settings.update(_SETTING_OVERRIDES.get(self._ext.name, {}))
         if settings:
             self._settings.update(settings)
 
         # signedSession configuration
         self._signed_session: SignedSessionClient | None = None
         self._signed_session = signed_session_client(self._ext.manifest)
+
+        # Shared by every runtime in the pool below: what the extension saved
+        # with storage.set survives restarts, encrypted (extensions/storage.py).
+        self._storage = ExtensionStorage(self._ext.name)
 
         # --- RUNTIME POOL CONFIGURATION ---
         self._max_runtimes = 2
@@ -187,6 +239,30 @@ class JSExtensionProvider(BaseProvider):
         """
         event = self._stop_event
         return event is not None and event.is_set()
+
+    # ─────────────────────── quality ──────────────────────────
+
+    @property
+    def quality_options(self) -> list[dict]:
+        """The ``qualityOptions`` this extension's manifest declares."""
+        from .quality_options import quality_options
+
+        manifest = getattr(getattr(self, "_ext", None), "manifest", None) or {}
+        return quality_options(manifest)
+
+    def select_quality(self, requested: Any, override: str | None = None) -> Any:
+        """The declared quality id for a Mornye tier, token or user pick.
+
+        See ``quality_options.pick_quality_option``. With no declared
+        options the request passes through unchanged.
+        """
+        from .quality_options import pick_quality_option
+
+        return pick_quality_option(
+            self.quality_options,
+            None if requested is None else str(requested),
+            override,
+        )
 
     # ─────────────────────── helpers ──────────────────────────
 
@@ -225,6 +301,12 @@ class JSExtensionProvider(BaseProvider):
             ),
             cancelled_probe=self._stop_requested,
             ext_name=self._ext.name,
+            granted_hosts=network_grants(
+                self._ext.manifest,
+                self._settings,
+                local_network=local_network.is_allowed(self._ext.name),
+            ),
+            storage=self._storage,
         )
         rt.start()
         return rt
@@ -277,9 +359,16 @@ class JSExtensionProvider(BaseProvider):
             with self._acquire_runtime() as rt:
                 return rt.call(method, *args, timeout=self._timeout_s, **kw)
         except ExtensionRuntimeError as e:
+            # An extension that has no such function is not a network
+            # problem: nothing was sent, and trying again cannot help.
+            missing = f"No method: {method}" in str(e)
             raise MornyeError(
-                kind=ErrorKind.NETWORK_ERROR,
-                message=str(e),
+                kind=ErrorKind.UNAVAILABLE if missing else ErrorKind.NETWORK_ERROR,
+                message=(
+                    f"the extension does not implement {method}()"
+                    if missing
+                    else str(e)
+                ),
                 provider=self.name,
             ) from e
         finally:
@@ -323,10 +412,11 @@ class JSExtensionProvider(BaseProvider):
 
         if self._signed_session is not None:
             try:
-                loop = asyncio.get_running_loop()
-                loop.create_task(self._signed_session.aclose())
+                asyncio.get_running_loop()
             except RuntimeError:
                 asyncio.run(self._signed_session.aclose())
+            else:
+                spawn(self._signed_session.aclose())
 
     def __enter__(self) -> Self:
         return self
@@ -411,16 +501,22 @@ class JSExtensionProvider(BaseProvider):
         its own ISRC/title/artist fallback, so a resolver outage must never
         make a previously downloadable track unavailable.
         """
+        source = (
+            str((metadata.extra_info or {}).get("provider_id") or "").strip().lower()
+        )
+        track_hint: dict[str, Any] = {
+            "name": metadata.title,
+            "artists": metadata.artists,
+            "album_name": metadata.album,
+            "duration_ms": metadata.duration_ms,
+            "isrc": metadata.isrc,
+        }
+        if source:
+            track_hint["provider_id"] = source
         options: dict[str, Any] = {
             "duration_ms": metadata.duration_ms,
             "spotify_id": metadata.id,
-            "track": {
-                "name": metadata.title,
-                "artists": metadata.artists,
-                "album_name": metadata.album,
-                "duration_ms": metadata.duration_ms,
-                "isrc": metadata.isrc,
-            },
+            "track": track_hint,
         }
         spotify_url = self._spotify_track_url(metadata)
         if not spotify_url:
@@ -460,6 +556,182 @@ class JSExtensionProvider(BaseProvider):
 
     def handle_url(self, url: str) -> dict:
         return self._call("handleUrl", url) or {}
+
+    @staticmethod
+    def _url_metadata_cover(item: dict) -> str:
+        images = item.get("images")
+        image: Any
+        if isinstance(images, str):
+            image = images
+        elif isinstance(images, list) and images:
+            first = images[0]
+            image = (
+                first.get("url") or first.get("uri")
+                if isinstance(first, dict)
+                else first
+            )
+        else:
+            image = ""
+        return str(item.get("cover_url") or image or "")
+
+    @classmethod
+    def _url_metadata_track(
+        cls,
+        item: dict,
+        *,
+        collection: dict | None = None,
+        position: int = 0,
+        from_album: bool = False,
+    ) -> TrackMetadata:
+        if not isinstance(item, dict):
+            raise MornyeError(
+                ErrorKind.METADATA_ERROR,
+                "Extension returned a non-object track",
+            )
+        track_id = str(item.get("id") or "").strip()
+        title = str(item.get("name") or item.get("title") or "").strip()
+        if not track_id or not title:
+            raise MornyeError(
+                ErrorKind.METADATA_ERROR,
+                "Extension returned a track without an id or title",
+            )
+
+        collection = collection or {}
+        artists = (
+            item.get("artists") or item.get("artist") or collection.get("artists") or ""
+        )
+        album = item.get("album_name") or ""
+        if from_album:
+            album = album or collection.get("name") or ""
+        total_tracks = len(collection.get("tracks") or []) if from_album else 0
+        provider_id = str(item.get("provider_id") or "").strip().lower()
+        album_artist = item.get("album_artist") or (
+            collection.get("artists") if from_album else ""
+        )
+        return TrackMetadata(
+            id=track_id,
+            title=title,
+            artists=artists,
+            album=album,
+            album_artist=album_artist or artists,
+            isrc=str(item.get("isrc") or "").strip().upper(),
+            track_number=item.get("track_number") or (position if from_album else 0),
+            disc_number=item.get("disc_number") or 1,
+            total_tracks=item.get("total_tracks") or total_tracks,
+            total_discs=item.get("total_discs") or 1,
+            duration_ms=item.get("duration_ms") or 0,
+            release_date=str(item.get("release_date") or ""),
+            cover_url=cls._url_metadata_cover(item)
+            or cls._url_metadata_cover(collection),
+            external_url=str(
+                item.get("external_urls") or item.get("external_url") or ""
+            ),
+            copyright=str(item.get("copyright") or ""),
+            publisher=str(item.get("label") or item.get("publisher") or ""),
+            composer=str(item.get("composer") or ""),
+            genre=str(item.get("genre") or ""),
+            # The album's barcode, for the card's UPC row. Extensions that
+            # know it (Qobuz, Beatport, YT Music...) send it on the track or
+            # on the collection; it used to be dropped here.
+            upc=str(
+                item.get("upc")
+                or item.get("barcode")
+                or (
+                    collection.get("upc") or collection.get("barcode")
+                    if from_album
+                    else ""
+                )
+                or ""
+            ).strip(),
+            is_explicit=bool(item.get("explicit")),
+            preview_url=str(item.get("preview_url") or ""),
+            extra_info={"provider_id": provider_id} if provider_id else {},
+            album_id=str(
+                item.get("album_id")
+                or (collection.get("id") if from_album else "")
+                or ""
+            ),
+            album_url=str(item.get("album_url") or ""),
+            artist_id=str(item.get("artist_id") or ""),
+            artist_url=str(item.get("artist_url") or ""),
+        )
+
+    def get_url(
+        self, url: str, **_: Any
+    ) -> (
+        tuple[str, list[TrackMetadata], str]
+        | tuple[str, list[TrackMetadata], str, dict[str, Any]]
+    ):
+        """Adapt an extension's handleUrl result to the metadata client contract."""
+        response = self.handle_url(url)
+        if not isinstance(response, dict) or response.get("success") is False:
+            reason = response.get("error") if isinstance(response, dict) else ""
+            raise MornyeError(
+                ErrorKind.TRACK_NOT_FOUND,
+                str(reason or "Extension could not resolve the URL"),
+                self.name,
+            )
+
+        kind = str(response.get("type") or "")
+        if kind == "track":
+            item = response.get("track")
+            if not isinstance(item, dict):
+                raise MornyeError(
+                    ErrorKind.METADATA_ERROR,
+                    "Extension returned no track metadata",
+                    self.name,
+                )
+            track = self._url_metadata_track(item)
+            return track.title, [track], track.cover_url
+
+        collection = (
+            response.get(kind) if kind in {"album", "playlist", "artist"} else None
+        )
+        if not isinstance(collection, dict):
+            raise MornyeError(
+                ErrorKind.METADATA_ERROR,
+                f"Extension returned unsupported URL metadata: {kind or 'unknown'}",
+                self.name,
+            )
+        raw_tracks = (
+            collection.get("top_tracks")
+            if kind == "artist"
+            else collection.get("tracks")
+        )
+        if not isinstance(raw_tracks, list):
+            raise MornyeError(
+                ErrorKind.METADATA_ERROR,
+                "Extension returned no collection tracks",
+                self.name,
+            )
+        tracks = [
+            self._url_metadata_track(
+                item,
+                collection=collection,
+                position=position,
+                from_album=kind == "album",
+            )
+            for position, item in enumerate(raw_tracks, start=1)
+        ]
+        collection_name = str(
+            collection.get("name") or collection.get("title") or "Unknown"
+        )
+        collection_cover = self._url_metadata_cover(collection) or (
+            tracks[0].cover_url if tracks else ""
+        )
+        if kind == "artist":
+            from ..core.concerts import normalize_concerts
+
+            concerts = normalize_concerts(collection.get("concerts"))
+            if concerts:
+                # The artist card's concerts badge reads this.
+                return (
+                    collection_name,
+                    tracks,
+                    collection_cover,
+                    {"concerts": concerts},
+                )
+        return collection_name, tracks, collection_cover
 
     def get_track(self, track_id: str) -> dict:
         return self._call("getTrack", track_id) or {}
@@ -512,24 +784,10 @@ class JSExtensionProvider(BaseProvider):
                 filename_format = filename_format(metadata)
             # Native provider tokens are not necessarily extension tokens:
             # Qobuz's JS extension treats an unrecognised "27" as CD quality.
-            # Prefer the canonical spelling only when its manifest declares it.
-            manifest = getattr(getattr(self, "_ext", None), "manifest", None) or {}
-            quality_ids = {
-                option.get("id")
-                for option in manifest.get("qualityOptions", [])
-                if isinstance(option, dict)
-            }
-            canonical_quality = {
-                "27": "HI_RES_LOSSLESS",
-                "7": "HI_RES",
-                "6": "LOSSLESS",
-            }.get(str(quality))
-            if (
-                canonical_quality is not None
-                and quality not in quality_ids
-                and canonical_quality in quality_ids
-            ):
-                quality = canonical_quality
+            # Always hand the extension one of the ids its manifest declares.
+            quality = self.select_quality(
+                quality, kwargs.pop("extension_quality", None)
+            )
             return await self._do_download_async(
                 metadata,
                 output_dir,
@@ -1127,10 +1385,9 @@ class JSExtensionProvider(BaseProvider):
 
         raw_concat = output_path.with_suffix(".raw.tmp")
         try:
-            with open(raw_concat, "wb") as out_f:
-                for seg_path in segments:
-                    with open(seg_path, "rb") as seg_f:
-                        out_f.write(seg_f.read())
+            # Off the event loop: this copies the whole track, and on the
+            # loop it would freeze every other download's progress meanwhile.
+            await asyncio.to_thread(_concatenate_files, segments, raw_concat)
         except Exception as e:
             logger.exception("[%s] Segment concatenation failed: %s", self.name, e)
             if raw_concat.exists():

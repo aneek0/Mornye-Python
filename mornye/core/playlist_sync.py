@@ -29,7 +29,7 @@ from .transcode import extension_for
 AudioIndex = dict[str, list[Path] | dict[str, list[Path]]]
 
 if TYPE_CHECKING:
-    from ..downloader import DownloadOptions
+    from ..application.download_engine import DownloadOptions
     from .models import TrackMetadata
 
 # Formats a track may already be on disk with. Ordered by preference: when the
@@ -318,6 +318,33 @@ def find_existing(
     return min(candidates, key=lambda p: (_extension_rank(p), str(p)))
 
 
+def library_scan_dirs_from(value: object) -> list[str]:
+    """The "existing library folders" setting as a list of paths (#272).
+
+    The GUI keeps it as one line of text, folders separated by ``;`` or new
+    lines; profiles and the Python API pass a list; the environment a
+    comma-separated string (see core/env_settings.py, which splits it before
+    it gets here). Blank entries are dropped, ``~`` is expanded.
+    """
+    if not value:
+        return []
+    if isinstance(value, str):
+        parts = re.split(r"[;\n]", value)
+    elif isinstance(value, (list, tuple)):
+        parts = [str(item) for item in value]
+    else:
+        return []
+    dirs: list[str] = []
+    for part in parts:
+        part = part.strip()
+        if not part:
+            continue
+        expanded = os.path.expanduser(part)
+        if expanded not in dirs:
+            dirs.append(expanded)
+    return dirs
+
+
 def find_existing_track(
     index: AudioIndex,
     track: TrackMetadata,
@@ -415,6 +442,30 @@ def render_m3u(entries: list[M3UEntry], playlist_path: Path | str) -> str:
     for entry in entries:
         lines.append(f"#EXTINF:{entry.duration_s},{entry.artists} - {entry.title}")
         lines.append(_relative_to(entry.path, base))
+    return "\n".join(lines) + "\n"
+
+
+def append_m3u(
+    existing: str, entries: list[M3UEntry], playlist_path: Path | str
+) -> str:
+    """Adds `entries` to an existing M3U, skipping paths it already lists.
+
+    Used when only part of a playlist was downloaded (a followed playlist's
+    new tracks): the tracks already listed keep their place, the new ones go
+    at the end. An empty or missing file starts a fresh one.
+    """
+    base = Path(playlist_path).parent
+    lines = [line for line in existing.splitlines() if line.strip()]
+    if not lines or lines[0].strip() != "#EXTM3U":
+        lines.insert(0, "#EXTM3U")
+    listed = {line.strip() for line in lines if not line.startswith("#")}
+    for entry in entries:
+        relative = _relative_to(entry.path, base)
+        if relative in listed:
+            continue
+        listed.add(relative)
+        lines.append(f"#EXTINF:{entry.duration_s},{entry.artists} - {entry.title}")
+        lines.append(relative)
     return "\n".join(lines) + "\n"
 
 
